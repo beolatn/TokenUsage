@@ -36,7 +36,11 @@ const AGENT_MODE_DIRNAME = 'local-agent-mode-sessions';
 // Bumped for 2.1.0 (09.10.2026): two counting fixes change past days too. Responses written
 // several times into the log were counted several times (now once), and subagent logs were never
 // read (now included). Days older than the live window cannot be recomputed and keep their figures.
-const ARCHIVE_REBUILD_TAG = '2.1.0-dedup-subagents';
+// Bumped for 2.6 (25.11.2026): archive files were named after the UTC date of local midnight, one
+// day early east of UTC. The 2.6 run moves every older file to the local day it really holds
+// (_migrateArchiveDates). Users who never ran 2.1.0 still get that rewrite as well.
+const ARCHIVE_REBUILD_TAG    = '2.6.0-local-dates';
+const ARCHIVE_REBUILD_TAG_21 = '2.1.0-dedup-subagents';
 
 // Reads Claude Code's own retention window from ~/.claude/settings.json so the plugin's
 // read depth matches what the user actually configured (v1.7). Falls back to Anthropic's
@@ -271,8 +275,9 @@ const STRINGS = {
     chipOut:          'Out',
     chipCWr:          'C.Wr',
     chipCRd:          'C.Rd',
-    startedYesterday: 'Started yesterday · spans multiple days',
-    startedDate:      (d) => `Started ${d} · spans multiple days`,
+    startedYesterday: 'Started yesterday',
+    startedDate:      (d) => `Started ${d}`,
+    spansDays:        'spans multiple days',
     startedToday:     (t) => `Started today at ${t}`,
     thisSession:      'This Session',
     today:            'Today',
@@ -365,6 +370,7 @@ const STRINGS = {
     cleanupSaved:  (n) => `Retention updated — Claude Code will now keep session files for ${n} days.`,
     cleanupFailed: 'Failed to update retention: ',
     archiveBackfilled: (n) => `Token Usage archived ${n} days of history.`,
+    archiveDatesFixed: (n) => `Token Usage moved ${n} archive days to their correct date. They were filed one day too early until now.`,
     calPrev:          'Previous month',
     calNext:          'Next month',
     calNoteTitle:     (d) => `Note — ${d}`,
@@ -413,8 +419,9 @@ const STRINGS = {
     chipOut:          'Out',
     chipCWr:          'C.Wr',
     chipCRd:          'C.Rd',
-    startedYesterday: 'Gestern begonnen · über mehrere Tage',
-    startedDate:      (d) => `Begonnen am ${d} · über mehrere Tage`,
+    startedYesterday: 'Gestern begonnen',
+    startedDate:      (d) => `Begonnen am ${d}`,
+    spansDays:        'über mehrere Tage',
     startedToday:     (t) => `Heute begonnen um ${t}`,
     thisSession:      'Diese Session',
     today:            'Heute',
@@ -507,6 +514,7 @@ const STRINGS = {
     cleanupSaved:  (n) => `Aufbewahrung aktualisiert — Claude Code behält Session-Dateien jetzt ${n} Tage.`,
     cleanupFailed: 'Aktualisierung fehlgeschlagen: ',
     archiveBackfilled: (n) => `Token Usage hat ${n} Tage Historie archiviert.`,
+    archiveDatesFixed: (n) => `Token Usage hat ${n} Archivtage auf ihr richtiges Datum verschoben. Bisher standen sie einen Tag zu früh.`,
     calPrev:          'Vorheriger Monat',
     calNext:          'Nächster Monat',
     calNoteTitle:     (d) => `Notiz — ${d}`,
@@ -644,8 +652,9 @@ const STRINGS = {
     chipOut:          'Out',
     chipCWr:          'C.Wr',
     chipCRd:          'C.Rd',
-    startedYesterday: 'Démarrée hier · s\'étend sur plusieurs jours',
-    startedDate:      (d) => `Démarrée le ${d} · s'étend sur plusieurs jours`,
+    startedYesterday: 'Démarrée hier',
+    startedDate:      (d) => `Démarrée le ${d}`,
+    spansDays:        's\'étend sur plusieurs jours',
     startedToday:     (time) => `Démarrée aujourd'hui à ${time}`,
     thisSession:      'Cette session',
     today:            'Aujourd\'hui',
@@ -738,6 +747,7 @@ const STRINGS = {
     cleanupSaved:  (n) => `Conservation mise à jour — Claude Code conservera les fichiers de session pendant ${n} jours.`,
     cleanupFailed: 'Échec de la mise à jour : ',
     archiveBackfilled: (n) => `Token Usage a archivé ${n} jours d'historique.`,
+    archiveDatesFixed: (n) => `Token Usage a déplacé ${n} jours d'archive à leur bonne date. Jusqu'ici, ils étaient classés un jour trop tôt.`,
     calPrev:          'Mois précédent',
     calNext:          'Mois suivant',
     calNoteTitle:     (d) => `Note — ${d}`,
@@ -875,8 +885,9 @@ const STRINGS = {
     chipOut:          'Out',
     chipCWr:          'C.Wr',
     chipCRd:          'C.Rd',
-    startedYesterday: 'Avviata ieri · si estende su più giorni',
-    startedDate:      (d) => `Avviata il ${d} · si estende su più giorni`,
+    startedYesterday: 'Avviata ieri',
+    startedDate:      (d) => `Avviata il ${d}`,
+    spansDays:        'si estende su più giorni',
     startedToday:     (time) => `Avviata oggi alle ${time}`,
     thisSession:      'Questa sessione',
     today:            'Oggi',
@@ -969,6 +980,7 @@ const STRINGS = {
     cleanupSaved:  (n) => `Conservazione aggiornata — Claude Code conserverà i file di sessione per ${n} giorni.`,
     cleanupFailed: 'Aggiornamento non riuscito: ',
     archiveBackfilled: (n) => `Token Usage ha archiviato ${n} giorni di cronologia.`,
+    archiveDatesFixed: (n) => `Token Usage ha spostato ${n} giorni dell'archivio alla data corretta. Finora erano registrati un giorno prima.`,
     calPrev:          'Mese precedente',
     calNext:          'Mese successivo',
     calNoteTitle:     (d) => `Nota — ${d}`,
@@ -1109,8 +1121,9 @@ const STRINGS = {
     chipOut:          'Sal',
     chipCWr:          'C.Esc',
     chipCRd:          'C.Lec',
-    startedYesterday: 'Comenzó ayer · abarca varios días',
-    startedDate:      (d) => `Comenzó el ${d} · abarca varios días`,
+    startedYesterday: 'Comenzó ayer',
+    startedDate:      (d) => `Comenzó el ${d}`,
+    spansDays:        'abarca varios días',
     startedToday:     (t) => `Comenzó hoy a las ${t}`,
     thisSession:      'Esta sesión',
     today:            'Hoy',
@@ -1203,6 +1216,7 @@ const STRINGS = {
     cleanupSaved:  (n) => `Retención actualizada — Claude Code conservará ahora los archivos de sesión durante ${n} días.`,
     cleanupFailed: 'Error al actualizar la retención: ',
     archiveBackfilled: (n) => `Token Usage archivó ${n} días de historial.`,
+    archiveDatesFixed: (n) => `Token Usage movió ${n} días del archivo a su fecha correcta. Hasta ahora figuraban un día antes.`,
     calPrev:          'Mes anterior',
     calNext:          'Mes siguiente',
     calNoteTitle:     (d) => `Nota — ${d}`,
@@ -1630,6 +1644,55 @@ function dayStart(date) {
 }
 function daysAgoTs(n) {
   const d = new Date(); d.setDate(d.getDate() - n); d.setHours(0, 0, 0, 0); return d.getTime();
+}
+// Local calendar date as YYYY-MM-DD (2.6). Before 2.6 the archive and the report used
+// toISOString().slice(0, 10), which is the UTC date: east of UTC local midnight is still the
+// previous day in UTC, so every archive file carried the date of the day before.
+function localDateStr(date) {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+// Turns an archive file's `date:` value into the local midnight of the day it holds (2.6).
+// `isLocal` is true for files written since 2.6 (frontmatter `dateBasis: local`): the date is
+// the local day as written. Older files carry the UTC date of the local midnight they were
+// written for. That day is either the same calendar date (UTC and west of UTC) or the next
+// one (east of UTC), and exactly one of the two maps back to the stored date, also across
+// DST changes. Returns null for anything that is not a date.
+// Subtitle of "This Session" (2.6). Before 2.6 "yesterday" came from the hours since midnight
+// rounded down, so a session from yesterday afternoon showed its date and one from the afternoon
+// before showed "yesterday", and "spans multiple days" stood under every session that began
+// before today. Now both go by calendar days: yesterday is the calendar day before today, and
+// the addition only shows when the session has responses on at least two calendar days.
+function sessionSubtitle(startTs, endTs, nowTs) {
+  if (!startTs) return '';
+  const start    = new Date(startTs);
+  const startDay = dayStart(start);
+  const todayMid = dayStart(new Date(nowTs));
+  if (startDay >= todayMid) {
+    return t('startedToday', start.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
+  }
+  const y = new Date(todayMid); y.setDate(y.getDate() - 1);
+  const base = startDay === dayStart(y)
+    ? t('startedYesterday')
+    : t('startedDate', start.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }));
+  const spans = endTs != null && dayStart(new Date(endTs)) !== startDay;
+  return spans ? `${base} · ${t('spansDays')}` : base;
+}
+function archiveDateStr(raw) {
+  if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw.toISOString().slice(0, 10);
+  return raw != null ? String(raw).trim().slice(0, 10) : null;
+}
+function archiveDayTs(raw, isLocal) {
+  const s = archiveDateStr(raw);
+  const m = s && /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  const y = +m[1], mo = +m[2] - 1, da = +m[3];
+  const same = new Date(y, mo, da).getTime();
+  if (isLocal) return same;
+  const next = new Date(y, mo, da + 1).getTime();
+  if (new Date(same).toISOString().slice(0, 10) === s) return same;
+  if (new Date(next).toISOString().slice(0, 10) === s) return next;
+  return same;
 }
 // Maps the plugin's 2-letter UI language to a BCP-47 locale for Intl date formatting
 // (month names, weekday headers in the NextGen calendar). Everything else in the plugin
@@ -2821,6 +2884,8 @@ class AnthropicUsageView extends obsidian.ItemView {
         lastAction:   all[0] || null,
         session:      aggregate(sessionEntries),
         sessionStart: sessionEntries.length > 0 ? Math.min(...sessionEntries.map(e => e.timestamp)) : null,
+        // 2.6: last response of the session, so "spans multiple days" only shows when it does.
+        sessionEnd:   sessionEntries.length > 0 ? Math.max(...sessionEntries.map(e => e.timestamp)) : null,
         today:        todayAgg,
         avgDaily,
         slotAvg,
@@ -3320,21 +3385,7 @@ class AnthropicUsageView extends obsidian.ItemView {
 
     this._renderWindow5h(el);
 
-    let sessionSub = '';
-    if (d.sessionStart) {
-      const startTs  = d.sessionStart;
-      const todayMid = dayStart(new Date());
-      const start    = new Date(startTs);
-      if (startTs < todayMid) {
-        const daysAgo = Math.floor((todayMid - startTs) / 86_400_000);
-        sessionSub = daysAgo === 1
-          ? t('startedYesterday')
-          : t('startedDate', start.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }));
-      } else {
-        sessionSub = t('startedToday', start.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
-      }
-    }
-    this._renderPeriod(el, 'this-session', t('thisSession'), d.session, sessionSub);
+    this._renderPeriod(el, 'this-session', t('thisSession'), d.session, sessionSubtitle(d.sessionStart, d.sessionEnd, Date.now()));
     this._renderPeriodToday(el, d);
   }
 
@@ -3585,6 +3636,20 @@ class AnthropicUsageView extends obsidian.ItemView {
     add('5h limit hits observed', wp.totalSession ?? (wp.span ? wp.span.n : 0), 'hits', 'within retention window');
     add('Weekly limit hits observed', wp.weeklyHits,          'hits',   'within retention window');
     add('Counting',                  'input + output',        '',       'plugin figures; officially cache writes appear to count as well');
+    // 2.6: since recording began. Same rows in the Dashboard export (exportKpisCsv).
+    const lt = this._lifetimeTotals();
+    if (lt.firstTs !== null) {
+      const ltScope = 'since ' + csvIsoNode(lt.firstTs) + ', only as far back as Claude Code logs and the daily archive reach';
+      add('Recording began',              csvIsoNode(lt.firstTs), 'date', 'first day with data');
+      add('All tokens since recording began',     lt.total,       'tokens',    ltScope);
+      add('Counted tokens since recording began', lt.counted,     'tokens',    ltScope + ', input + output');
+      add('Input since recording began',          lt.input,       'tokens',    ltScope);
+      add('Output since recording began',         lt.output,      'tokens',    ltScope);
+      add('Cache write since recording began',    lt.cacheCreate, 'tokens',    ltScope);
+      add('Cache read since recording began',     lt.cacheRead,   'tokens',    ltScope);
+      add('Responses since recording began',      lt.calls,       'responses', ltScope);
+      add('Active days since recording began',    lt.activeDays,  'days',      ltScope);
+    }
     add('Exported at',               new Date().toISOString(), 'ISO 8601', '');
     return rows;
   }
@@ -4061,9 +4126,15 @@ class AnthropicUsageView extends obsidian.ItemView {
   //
   // Backfills, not just "today": every refresh walks ALL days currently present in
   // entries30 (the live retentionDays read window), not only the current calendar day.
-  // Any past day that doesn't have an archive file yet gets written once and then left
-  // alone — past days are final, no need to re-read or re-diff them. Today's file keeps
+  // Any past day that doesn't have an archive file yet gets written. Today's file keeps
   // being recomputed and only overwritten if its content actually changed.
+  //
+  // 2.6: a past day is no longer final the moment its file exists. If the logs hold more
+  // responses for that day than the file, the file is rewritten. Before 2.6 a day stayed
+  // short for good when its last responses came after the last refresh of that day (for
+  // example Obsidian already closed). Never the other way round: when Claude Code has started
+  // deleting a day's logs, the live data for it is smaller and the archive file wins.
+  // Dates are local calendar days (frontmatter `dateBasis: local`), see archiveDayTs().
   //
   // This covers two real gaps a "today only" version would have:
   //   - First install: the plugin's very first refresh archives whatever history is
@@ -4074,6 +4145,10 @@ class AnthropicUsageView extends obsidian.ItemView {
   // is unrecoverable — that's a hard physical limit, not a bug in this logic.
   async _archiveDays() {
     if (!this.data || this.plugin.settings.archiveEnabled === false) return;
+    // Refreshes can overlap (button, interval, watcher). Two runs moving files at the same
+    // time could step on each other during the 2.6 date migration, so one at a time.
+    if (this._archiveBusy) return;
+    this._archiveBusy = true;
     try {
       const entries = this.data.entries30 || [];
       if (entries.length === 0) return;
@@ -4098,21 +4173,32 @@ class AnthropicUsageView extends obsidian.ItemView {
       // about, once, rather than a Notice popping up on every single day forever.
       let newlyArchived = 0;
 
-      // One-shot rebuild (v1.8): a past day's archive file is normally final, but when a NEW data
-      // source is added (agent mode) the already-written totals are too low. Left alone they would
-      // silently take over again the moment such a day ages out of the live window, looking like
-      // the numbers dropped by themselves. Rebuilding is inherently limited to what byDay holds —
-      // days still backed by complete live entries — so older files are never touched with
-      // half-known data. Runs exactly once per tag, then reverts to the normal skip behaviour.
-      const forceRewrite = this.plugin.settings.archiveRebuildDone !== ARCHIVE_REBUILD_TAG;
+      // One-shot runs per tag (v1.8, 2.1.0, 2.6). 2.6 moves the existing files to their local
+      // date first (_migrateArchiveDates). The unconditional rewrite of every live day (v1.8
+      // agent mode, 2.1.0 counting fixes) is only still owed by users who never ran 2.1.0. It is
+      // limited to what byDay holds, so older files are never touched with half-known data.
+      const doneTag      = this.plugin.settings.archiveRebuildDone;
+      const migrateRun   = doneTag !== ARCHIVE_REBUILD_TAG;
+      const forceRewrite = migrateRun && doneTag !== ARCHIVE_REBUILD_TAG_21;
+      if (migrateRun) {
+        const moved = await this._migrateArchiveDates(folder);
+        if (moved > 0) new obsidian.Notice(t('archiveDatesFixed', moved));
+      }
 
       for (const [dTs, dayEntries] of byDay) {
         const isToday  = dTs === todayTs;
-        const dateStr  = new Date(dTs).toISOString().slice(0, 10);
+        const dateStr  = localDateStr(dTs);
         const filePath = `${folder}/${dateStr}.md`;
         const existing = this.plugin.app.vault.getAbstractFileByPath(filePath);
 
-        if (existing && !isToday && !forceRewrite) continue; // past day, already archived — final, skip
+        // Past day already archived: rewrite only if the logs hold more responses than the file
+        // (heals days cut short before 2.6), never fewer (logs partly deleted by Claude Code).
+        // Right after the migration the metadata cache may still describe the old contents, so
+        // that run reads the files themselves.
+        if (existing && !isToday && !forceRewrite) {
+          const archived = await this._archivedCalls(existing, !migrateRun);
+          if (dayEntries.length <= archived) continue;
+        }
 
         const agg      = aggregate(dayEntries);
         const sessions = new Set(dayEntries.map(e => e.sessionId || 'unknown')).size;
@@ -4146,16 +4232,87 @@ class AnthropicUsageView extends obsidian.ItemView {
 
       if (newlyArchived > 1) new obsidian.Notice(t('archiveBackfilled', newlyArchived));
 
-      // Mark the rebuild as done only after the loop actually completed. On an exception we fall
+      // Mark the run as done only after the loop actually completed. On an exception we fall
       // into catch below without setting the flag, so the next refresh simply tries again rather
-      // than leaving the archive half-migrated.
-      if (forceRewrite) {
+      // than leaving the archive half-migrated (the migration itself is safe to repeat).
+      if (migrateRun) {
         this.plugin.settings.archiveRebuildDone = ARCHIVE_REBUILD_TAG;
         await this.plugin.saveSettings();
       }
     } catch (e) {
       console.error('Token Usage archive error:', e);
+    } finally {
+      this._archiveBusy = false;
     }
+  }
+
+  // Number of responses an archive file holds (2.6). The metadata cache is free, but it can
+  // lag behind a write, so the migration run and any file without parsed frontmatter fall back
+  // to reading the file.
+  async _archivedCalls(file, trustCache) {
+    if (trustCache) {
+      const fc = this.plugin.app.metadataCache.getFileCache(file);
+      const fm = fc && fc.frontmatter;
+      if (fm && typeof fm.calls === 'number') return fm.calls;
+    }
+    const text = await this.plugin.app.vault.read(file);
+    const m = /^calls:[ \t]*(\d+)[ \t]*\r?$/m.exec(text);
+    return m ? Number(m[1]) : 0;
+  }
+
+  // One-time move of the archive files to the local day they really hold (2.6). Before 2.6 a
+  // file was named after the UTC date of local midnight, so east of UTC (Europe, Asia) every
+  // file carried the date of the day before. Each file not yet marked `dateBasis: local` gets
+  // the right date in name, frontmatter and heading, and the marker. West of UTC and at UTC
+  // the date stays and only the marker is added. Only the plugin's own files are touched
+  // (tags: [token-usage-archive]), and only those named exactly after their date. Copies a sync
+  // service made when two devices wrote the same day (seen in the wild: "2026-11-05-BOLSurface.md"
+  // from OneDrive) stay as they are; _readArchiveDays() prefers the regular file for that day.
+  // Returns how many files moved to another date.
+  async _migrateArchiveDates(folder) {
+    const vault = this.plugin.app.vault;
+    const folderFile = vault.getAbstractFileByPath(folder);
+    if (!folderFile || !folderFile.children) return 0;
+
+    const plan = [];
+    for (const file of folderFile.children.slice()) {
+      if (!file.path || !file.path.endsWith('.md')) continue;
+      const text = await vault.read(file);
+      if (!/^tags: \[token-usage-archive\][ \t]*\r?$/m.test(text)) continue;
+      if (/^dateBasis:[ \t]*local[ \t]*\r?$/m.test(text)) continue;
+      const m = /^date: (\d{4}-\d{2}-\d{2})[ \t]*$/m.exec(text);
+      if (!m || file.path.split('/').pop() !== `${m[1]}.md`) continue;
+      const dayTs = archiveDayTs(m[1], false);
+      if (dayTs == null) continue;
+      const to = localDateStr(dayTs);
+      const newText = text
+        .replace(/^date: \d{4}-\d{2}-\d{2}[ \t]*$/m, `date: ${to}\ndateBasis: local`)
+        .replace(`# Token Usage — ${m[1]}`, `# Token Usage — ${to}`);
+      plan.push({ file, from: m[1], to, newText });
+    }
+
+    // Newest first. East of UTC each file moves one day forward, onto the path of the next newer
+    // file, which by then has already been moved on. An interruption at any point loses nothing:
+    // whatever is not moved yet is still unmarked and the next run picks it up again.
+    plan.sort((a, b) => b.from.localeCompare(a.from));
+    let moved = 0;
+    for (const p of plan) {
+      const target = `${folder}/${p.to}.md`;
+      const existing = vault.getAbstractFileByPath(target);
+      if (existing) await vault.modify(existing, p.newText);
+      else await vault.create(target, p.newText);
+      if (p.to !== p.from) moved++;
+    }
+    // The oldest file of every run of consecutive days is left behind with its contents already
+    // copied one day on. It goes to the trash (Obsidian's setting decides which one).
+    const targets = new Set(plan.map(p => p.to));
+    for (const p of plan) {
+      if (p.to === p.from || targets.has(p.from)) continue;
+      const fileManager = this.plugin.app.fileManager;
+      if (fileManager && typeof fileManager.trashFile === 'function') await fileManager.trashFile(p.file);
+      else await vault.trash(p.file, true);
+    }
+    return moved;
   }
 
   _buildArchiveContent(dateStr, agg, sessions, modelCts, modelTok, rootTok) {
@@ -4164,6 +4321,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push('---');
     lines.push('tags: [token-usage-archive]');
     lines.push(`date: ${dateStr}`);
+    lines.push('dateBasis: local'); // 2.6: date is the local calendar day, see archiveDayTs()
     lines.push(`input: ${agg.input}`);
     lines.push(`output: ${agg.output}`);
     lines.push(`cacheCreate: ${agg.cacheCreate}`);
@@ -4227,14 +4385,15 @@ class AnthropicUsageView extends obsidian.ItemView {
     const folderFile = this.plugin.app.vault.getAbstractFileByPath(folder);
     if (!folderFile || !folderFile.children) return [];
 
-    const out = [];
+    const byTs = new Map(); // dayTs -> { day, regular }
     for (const file of folderFile.children) {
       if (!file.path || !file.path.endsWith('.md')) continue;
       const cache = this.plugin.app.metadataCache.getFileCache(file);
       const fm = cache && cache.frontmatter;
       if (!fm || !fm.date) continue;
-      const dTs = dayStart(new Date(fm.date));
-      if (dTs >= beforeTs) continue; // still covered by live data — avoid double counting
+      // 2.6: before, new Date(fm.date) read the date as UTC midnight, the day before west of UTC.
+      const dTs = archiveDayTs(fm.date, fm.dateBasis === 'local');
+      if (dTs == null || dTs >= beforeTs) continue; // still covered by live data — avoid double counting
       const mt = fm.modelTokens || {};
       // byRoot (01.09.2026, two levels): old archive files predating this feature, or the very
       // short-lived flat byProject: format from earlier today, simply have fm.byRoot ===
@@ -4250,7 +4409,7 @@ class AnthropicUsageView extends obsidian.ItemView {
         const total = Object.values(projects).reduce((s, v) => s + (typeof v === 'number' ? v : 0), 0);
         br[rootLabel] = { total, projects };
       }
-      out.push({
+      const day = {
         ts:    dTs,
         label: new Date(dTs).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }),
         Haiku:  mt.Haiku  || 0,
@@ -4266,9 +4425,50 @@ class AnthropicUsageView extends obsidian.ItemView {
         cacheCreate: fm.cacheCreate || 0,
         cacheRead:   fm.cacheRead || 0,
         byRoot:      br,
-      });
+      };
+      // 2.6: one entry per day. When a sync service has left a second copy of a day (two devices
+      // writing the same vault, e.g. "2026-11-05-BOLSurface.md"), the file named exactly after its
+      // date wins. Before, both were returned and whichever came last silently took over.
+      const regular = file.path.split('/').pop() === `${archiveDateStr(fm.date)}.md`;
+      const prev = byTs.get(dTs);
+      if (!prev || (regular && !prev.regular)) byTs.set(dTs, { day, regular });
     }
-    return out;
+    return [...byTs.values()].map(x => x.day);
+  }
+
+  // Tokens since recording began (2.6, Björn 03.11.2026). Same two sources as _buildDaysBetween():
+  // the live logs for the days Claude Code still keeps, the daily archive for everything older.
+  // Recording begins on the first day either source has data for. The total can only reach back as
+  // far as those two sources do; the Dashboard says so next to it. Sums _buildDaysBetween(), so a
+  // day counts exactly as in every chart and report. `untilDayTs` (optional, check scripts only)
+  // ends the range before that local day.
+  _lifetimeTotals(untilDayTs) {
+    const d = this.data || {};
+    const retentionDays = d.retentionDays || 30;
+    const r = { input: 0, output: 0, cacheCreate: 0, cacheRead: 0, calls: 0 };
+    let firstTs = null;
+    for (const a of this._readArchiveDays(Infinity)) {
+      if (a.reqs > 0 && (firstTs === null || a.ts < firstTs)) firstTs = a.ts;
+    }
+    for (const e of (d.entries30 || [])) {
+      const day = dayStart(new Date(e.timestamp));
+      if (firstTs === null || day < firstTs) firstTs = day;
+    }
+    const base = { firstTs: null, activeDays: 0, retentionDays, archiveEnabled: this.plugin.settings.archiveEnabled !== false };
+    if (firstTs === null) return Object.assign(r, base, { total: 0, counted: 0 });
+    const endTs = untilDayTs != null ? untilDayTs - 1 : Date.now();
+    let activeDays = 0;
+    for (const day of this._buildDaysBetween(firstTs, endTs)) {
+      if (!day.reqs) continue;
+      r.input += day.input || 0; r.output += day.output || 0;
+      r.cacheCreate += day.cacheCreate || 0; r.cacheRead += day.cacheRead || 0;
+      r.calls += day.reqs; activeDays++;
+    }
+    return Object.assign(r, base, {
+      total:   r.input + r.output + r.cacheCreate + r.cacheRead,
+      counted: r.input + r.output,
+      firstTs, activeDays,
+    });
   }
 
   _buildDayRange(totalDays) {
@@ -4289,7 +4489,12 @@ class AnthropicUsageView extends obsidian.ItemView {
     const retentionDays = d.retentionDays || 30;
     const liveFloorTs   = daysAgoTs(retentionDays);
 
-    const archiveByTs = new Map(this._readArchiveDays(liveFloorTs).map(a => [a.ts, a]));
+    // 2.6: all archive days, not only those before the live window. Inside the window the logs
+    // stay the source, unless the archive holds more responses for a day than the logs do. That
+    // happens when Claude Code has already deleted part of a day (the oldest day of the window),
+    // or when a session file vanished early (seen 23.10.2026: archive 43 responses, logs none).
+    // Same rule as _archiveDays(): a day never shrinks.
+    const archiveByTs = new Map(this._readArchiveDays(Infinity).map(a => [a.ts, a]));
 
     // Group live entries by calendar day once — O(N) — instead of filtering the whole
     // array per day (O(days × N)). Matters now that refresh() calls this on every tick
@@ -4345,6 +4550,8 @@ class AnthropicUsageView extends obsidian.ItemView {
         byRoot[rootLabel].total += tok;
         byRoot[rootLabel].projects[projLabel] = (byRoot[rootLabel].projects[projLabel] || 0) + tok;
       }
+      const archived = archiveByTs.get(from);
+      if (archived && archived.reqs > reqs) { out.push(archived); continue; }
       out.push({
         ts: from,
         label: new Date(from).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }),
@@ -4443,7 +4650,7 @@ class AnthropicUsageView extends obsidian.ItemView {
 
     lines.push('---');
     lines.push('tags: [plugin, token-usage, report]');
-    lines.push(`date: ${now.toISOString().slice(0, 10)}`);
+    lines.push(`date: ${localDateStr(now)}`);
     lines.push(`updated: "${ts}"`);
     lines.push('---', '', '# Token Usage Report', '');
     lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${ts}`, '');
@@ -4554,7 +4761,7 @@ class AnthropicUsageView extends obsidian.ItemView {
 
     lines.push('---');
     lines.push('tags: [plugin, token-usage, vault-report]');
-    lines.push(`date: ${now.toISOString().slice(0, 10)}`);
+    lines.push(`date: ${localDateStr(now)}`);
     lines.push(`updated: "${ts}"`);
     lines.push('---', '', '# Vault Token Usage — Projects', '');
     lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${ts}. Covers the last ${reportPeriodDays} days (Settings → Report period).`, '');
@@ -4749,6 +4956,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       avgDaily: d.avgDaily || 0,
       report: reportPayload,
       projects: this._computeProjectOverview(allDays),
+      lifetime: this._lifetimeTotals(), // 2.6: tokens since recording began
     }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
     return this._dashHtml({
@@ -4908,6 +5116,8 @@ tr:hover td{background:rgba(255,255,255,.03)}
 .cache-explain{padding:14px 16px;background:rgba(255,255,255,0.03);border-radius:6px;border-left:3px solid #334155;color:#cbd5e1;font-size:12px;line-height:1.7}
 .cache-explain strong{color:#f1f5f9}
 .cache-explain .hint{margin-top:10px;font-size:11px;color:#64748b;line-height:1.6}
+.lifetime-cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.lifetime-cards .card.lt-main .cv{color:#C9A227}
 .report-section{margin-bottom:16px}
 /* CSV export menu (v2.0) — sits in the header next to the tabs. Sized and coloured like the
    period select beside it so the header reads as one row of controls. */
@@ -4947,7 +5157,7 @@ tr:hover td{background:rgba(255,255,255,.03)}
 .proj-subrow .sub-muted{color:#475569}
 .proj-other-row td{color:#64748b;font-style:italic}
 @media(max-width:900px){.kpi-row{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:700px){.cards{grid-template-columns:1fr 1fr}.crow{grid-template-columns:1fr}.cache-cards{grid-template-columns:1fr}.kpi-row{grid-template-columns:1fr}}
+@media(max-width:700px){.cards{grid-template-columns:1fr 1fr}.crow{grid-template-columns:1fr}.cache-cards{grid-template-columns:1fr}.kpi-row{grid-template-columns:1fr}.lifetime-cards{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
@@ -5045,6 +5255,11 @@ tr:hover td{background:rgba(255,255,255,.03)}
       </div>
       <canvas id="cCache" height="90" style="margin-bottom:14px"></canvas>
       <div class="cache-explain" id="ccExplain"></div>
+    </div>
+    <div class="cb" id="lifetimeCard">
+      <h2>Since recording began <span class="live-note" id="lifetimeSince"></span></h2>
+      <div class="lifetime-cards" id="lifetimeCards"></div>
+      <div class="cache-explain" id="lifetimeNote"></div>
     </div>
   </div>
 
@@ -5712,6 +5927,21 @@ function exportKpisCsv(){
   add('5h window full after, high', rl.span ? rl.span.max : null, 'tokens', 'highest of your observed 5h-limit hits');
   add('5h limit hits observed', rl.totalSession, 'hits',        'all recorded data');
   add('Weekly limit hits observed',  rl.totalWeekly,  'hits',        'all recorded data');
+  // 2.6: since recording began, same rows as the plugin-side export.
+  var L = D.lifetime;
+  if (L && L.firstTs !== null && L.firstTs !== undefined) {
+    var day0 = csvIso(L.firstTs); // local date; iso() is UTC and would give the day before east of UTC
+    var lts = 'since ' + day0 + ', only as far back as Claude Code logs and the daily archive reach';
+    add('Recording began',                      day0,          'date',      'first day with data');
+    add('All tokens since recording began',     L.total,       'tokens',    lts);
+    add('Counted tokens since recording began', L.counted,     'tokens',    lts + ', input + output');
+    add('Input since recording began',          L.input,       'tokens',    lts);
+    add('Output since recording began',         L.output,      'tokens',    lts);
+    add('Cache write since recording began',    L.cacheCreate, 'tokens',    lts);
+    add('Cache read since recording began',     L.cacheRead,   'tokens',    lts);
+    add('Responses since recording began',      L.calls,       'responses', lts);
+    add('Active days since recording began',    L.activeDays,  'days',      lts);
+  }
   add('Exported at',             new Date().toISOString(), 'ISO 8601', '');
   downloadCsv(csvName('key-figures'), rows);
 }
@@ -5923,10 +6153,47 @@ function renderProjects(n){
 
 renderLimitHero();
 renderKpiRow();
+// 2.6: tokens since recording began. Not tied to the period dropdown. The note next to it is
+// part of the feature (Björn, 03.11.2026): the total only reaches back as far as the logs and
+// the daily archive do.
+function lifetimeDate(ts){ return new Date(ts).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}); }
+function renderLifetime(){
+  var L=D.lifetime, box=document.getElementById('lifetimeCards');
+  if(!box) return;
+  if(!L || L.firstTs===null || L.firstTs===undefined){
+    document.getElementById('lifetimeCard').style.display='none';
+    return;
+  }
+  var exact=function(n){ return Number(n||0).toLocaleString('en-GB'); };
+  var cards=[
+    ['All tokens', L.total, 'lt-main'],
+    ['Counted (input + output)', L.counted, ''],
+    ['Responses', L.calls, ''],
+    ['Active days', L.activeDays, ''],
+    ['Input', L.input, ''],
+    ['Output', L.output, ''],
+    ['Cache write', L.cacheCreate, ''],
+    ['Cache read', L.cacheRead, '']
+  ];
+  box.innerHTML=cards.map(function(c){
+    var v=(c[0]==='Responses'||c[0]==='Active days') ? exact(c[1]) : fN(c[1]);
+    return '<div class="card '+c[2]+'" title="'+exact(c[1])+'"><div class="cv">'+v+'</div><div class="cl">'+c[0]+'</div></div>';
+  }).join('');
+  document.getElementById('lifetimeSince').textContent='since '+lifetimeDate(L.firstTs);
+  var note='Recording began on <strong>'+lifetimeDate(L.firstTs)+'</strong>, the first day the plugin has data for. '
+    +'<strong>This total only reaches back as far as Claude Code\\'s logs and the plugin\\'s daily archive.</strong> '
+    +'Claude Code keeps its logs for '+L.retentionDays+' days (cleanupPeriodDays in its settings); every older day comes from the daily archive. '
+    +'Days Claude Code had already deleted before the archive was running, and days while the archive was switched off, are missing from it.';
+  if(!L.archiveEnabled) note+=' <strong>The daily archive is switched off in the settings</strong>, so days older than '+L.retentionDays+' days drop out of this total once Claude Code deletes them.';
+  note+='<div class="hint">Counted is input + output, the figure the plugin puts next to a limit. All tokens adds cache write and cache read, the context a session sends along with every request. Usage on several computers is not added up: each day counts what this computer logged, or the daily archive if it holds more for that day.</div>';
+  document.getElementById('lifetimeNote').innerHTML=note;
+}
+
 renderWeekBar();
 document.getElementById('periodSel').value=String(D.defaultPeriod);
 applyPeriod(D.defaultPeriod);
 renderReports();
+renderLifetime();
 wireCsvMenu();
 <\/script>
 </body>
@@ -6156,6 +6423,17 @@ class AnthropicUsageSettingTab extends obsidian.PluginSettingTab {
 // with each release that has user-facing highlights worth surfacing (skip pure bugfix
 // releases — see AnthropicUsagePlugin._maybeShowWhatsNew()).
 const WHATS_NEW_HIGHLIGHTS = {
+  '2.6.0': [
+    'Days in the daily archive were filed one day too early. The plugin named each file after the UTC date of local midnight, which east of UTC is still the day before, and west of UTC it read the dates back a day early. So every day older than Claude Code keeps its logs showed one day early in the dashboard, the report and the calendar. That was our mistake. On its first start 2.6 moves your archive files to the day they really hold and tells you how many it moved.',
+
+    'Archive days that were cut short are completed. Up to 2.5 a past day was final as soon as its file existed, so responses after the last refresh of that day (for example with Obsidian already closed) were missing for good. Now a day is rewritten whenever the logs hold more for it, and it never shrinks: if the logs hold less, because Claude Code has already deleted part of a day or a conversation was deleted, the archive counts, also for days Claude Code still keeps.',
+
+    'New in the dashboard: all tokens since recording began, split into input, output, cache write and cache read, with responses and active days. The same figures are in the key figures CSV. The total only reaches back as far as Claude Code\'s logs and the daily archive do, and the dashboard says so next to it.',
+
+    'The subtitle under This Session is right now. "Started yesterday" goes by the calendar day, and "spans multiple days" only shows when the session really has responses on more than one day.',
+
+    'If a sync service left a second copy of an archive day, for example when two computers write to the same vault, the regular file counts. Before, whichever copy was read last counted.',
+  ],
   '2.5.1': [
     'Obsidian no longer freezes while Claude Code is busy. Up to 2.5.0 the sidebar read all your session logs again on every refresh, and during a busy session that happened every few seconds. With a long history (on our machine 245 files, 1.1 GB) each refresh blocked Obsidian for about four seconds. That was our mistake.',
 

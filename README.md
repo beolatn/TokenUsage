@@ -16,7 +16,7 @@ Instead of relying on API access or external dashboards, Token Usage reads Claud
 - Live sidebar panel with token breakdown across five time ranges
 - Separate display of all four token types: Input, Output, Cache Write (C.Write), Cache Read (C.Read)
 - Anchored 5-hour window matching how Anthropic actually meters: it opens with your first message and runs exactly five hours; a new one only starts once that span has elapsed, in fixed chained blocks regardless of pauses, and independently of the weekly reset
-- Context sub-labels under each section title — shows scope at a glance ("Anchored window · counts toward rate limit", "Started yesterday · spans multiple days", "Calendar day · since midnight")
+- Context sub-labels under each section title — shows scope at a glance ("Anchored window · counts toward rate limit", "Started yesterday · spans multiple days", "Calendar day · since midnight"), by calendar day (since 2.6)
 - Logarithmic scale for minibar widths — keeps all four token types visually proportional even across large magnitude differences
 - Spike warning — amber badge when today's usage is ≥ 2× your personal recent average (window follows your Claude data retention setting)
 - Collapsible sections — all five time-range sections fold individually, state persists across refreshes
@@ -28,7 +28,8 @@ Instead of relying on API access or external dashboards, Token Usage reads Claud
 - Model distribution — usage split by Haiku, Sonnet, Opus, and Fable
 - HTML dashboard with 30-day charts, model donut, top sessions table, cache efficiency analysis, and rate limit history
 - Markdown report export directly into your vault
-- Daily archive — compact Markdown summaries written to your vault, so long-term trends survive Claude Code's own 30-day cleanup. Backfills automatically on first install and after any gap
+- Daily archive — compact Markdown summaries written to your vault, so long-term trends survive Claude Code's own 30-day cleanup. Backfills automatically on first install and after any gap, completes days that were cut short, and never lets a day shrink (since 2.6)
+- **All tokens since recording began** (since 2.6) — a dashboard card with the total since the first day the plugin has data for, split by token type, with responses and active days, and an honest note on how far back it can reach
 - Adjustable Claude data retention — read and set `cleanupPeriodDays` directly from Settings, no manual JSON editing
 - **CSV export, two ways** — from the sidebar header into a configurable vault folder, or via the command palette. Three files (projects, daily detail, key figures), RFC 4180 with a UTF-8 BOM so Excel opens them correctly on the first try. The dashboard additionally offers a browser download
 - **Activity calendar over two months** instead of one, so the start of a month is no longer a nearly empty grid
@@ -155,7 +156,7 @@ Two time-range sections, each showing the same four token rows. A small logarith
 
 **This Session** and **Today** carry a dynamic sub-label explaining their scope:
 
-- **This Session** — shows the session start time ("Started today at 09:27" or "Started yesterday · spans multiple days"). A session in Claude Code can span multiple calendar days — so "This Session" may be larger than "Today". This is expected.
+- **This Session** — shows the session start time ("Started today at 09:27", "Started yesterday", or a date for older sessions). "Started yesterday" goes by the calendar day. The addition "· spans multiple days" appears only when the session has responses on at least two calendar days (since 2.6). A session in Claude Code can span multiple calendar days — so "This Session" may be larger than "Today". This is expected.
 - **Today** — always shows "Calendar day · since midnight".
 
 These three views — Current 5h Window, This Session, and Today — are independent cuts through the same data. They do not automatically nest inside each other. See the [help page](https://www.langeatn.de/media/token-usage/) for a full explanation.
@@ -201,7 +202,9 @@ The dashboard includes:
 - **Top sessions table** — the 10 most token-intensive sessions by date and identifier, live data window only, same reason
 - **Projects tab** — token usage broken down by vault/project: an overview (which vault, total tokens, share of the whole, active days, first/last active date) plus a day-by-vault detail table for the selected Report period. See [Vault / Project Breakdown](#vault--project-breakdown) below.
 
-- **CSV Export menu** in the header, next to the tabs — downloads the projects overview, the daily detail matrix, or the key figures. These go to your browser's download folder, because a page opened in a browser cannot choose a target directory. For files written straight into your vault, use the CSV button in the sidebar header instead; the menu says so at the point where you click
+- **Since recording began** (since 2.6) — a card at the end of the dashboard page with all tokens since the first day the plugin has data for: all tokens, counted tokens (input and output), responses, active days, and the four token types, exact numbers on hover. It is not tied to the Report period. The note beside it says how far back it can reach: only as far as Claude Code's logs (`cleanupPeriodDays`) and the daily archive go. Days Claude Code deleted before the archive saw them are missing, as are days with the archive switched off, and two computers writing into the same archive are not added up
+
+- **CSV Export menu** in the header, next to the tabs — downloads the projects overview, the daily detail matrix, or the key figures (since 2.6 including nine rows "... since recording began"). These go to your browser's download folder, because a page opened in a browser cannot choose a target directory. For files written straight into your vault, use the CSV button in the sidebar header instead; the menu says so at the point where you click
 
 The dashboard uses Chart.js (loaded once from CDN) and works offline after the first load.
 
@@ -254,6 +257,12 @@ Claude Code deletes its own session files automatically (30 days by default, con
 Every day you use Claude Code, the plugin writes one small Markdown file to `Token Usage Archive/` in your vault: YAML frontmatter with the day's totals (input, output, cache write, cache read, calls, sessions, model distribution) plus a short human-readable table. It never stores your actual conversations — aggregates only.
 
 On every refresh, the plugin checks all days still available in Claude Code's local files and backfills any day that doesn't have an archive entry yet. This covers a first install (your existing history gets archived immediately) and reopening after Obsidian was closed for a while (any gap gets filled in, as long as Claude Code hasn't already deleted it).
+
+Each file is named after the local calendar day it holds (`2026-11-25.md` holds 25 November) and carries the marker `dateBasis: local`. Up to 2.5 the plugin filed every day one day too early in most time zones; on its first start, 2.6 moves existing files to the right day once and tells you how many it moved (see the 2.6.0 changelog).
+
+A past day is written again whenever Claude Code's logs hold more responses for it than the archive, so a day that was cut short (for example because Obsidian was closed before its last refresh) gets completed. It is never written with fewer, so a day never shrinks. For the same reason the archive also counts for days Claude Code still keeps, if it holds more responses than the logs, for example after a conversation was deleted.
+
+The archive is a record per computer. If two computers write into the same vault, a sync service may leave a second copy of a day (such as `2026-11-05-Laptop.md`); the regular file counts, and for a past day the computer with more responses wins. The plugin does not add two computers together.
 
 The archive is on by default and can be turned off in Settings, along with the folder path. See [Known Behavior](#known-behavior) for the honest limit on how far back this can reach.
 
@@ -380,7 +389,7 @@ The footer shows "Claude 5h resets in: ~Xh Ym". The tilde (~) is intentional —
 
 **The archive backfills, but only what still exists on disk.**
 
-Claude Code deletes its own session files automatically — 30 days by default, or whatever you've set for `cleanupPeriodDays`. The plugin's archive (a small Markdown summary per day, written to a folder in your vault — see [Archive](#archive) below) exists to survive that deletion. Every time the plugin refreshes, it checks all days still available locally and backfills any day that doesn't have an archive file yet — including a first install (it archives your existing history immediately) and reopening after Obsidian was closed for a while.
+Claude Code deletes its own session files automatically — 30 days by default, or whatever you've set for `cleanupPeriodDays`. The plugin's archive (a small Markdown summary per day, written to a folder in your vault — see [Archive](#archive) below) exists to survive that deletion. Every time the plugin refreshes, it checks all days still available locally and backfills any day that doesn't have an archive file yet — including a first install (it archives your existing history immediately) and reopening after Obsidian was closed for a while. Since 2.6 it also completes a past day whose archive file holds fewer responses than the logs.
 
 The limit is physical, not a bug: the archive can only save what's still on disk at the moment it runs. If Obsidian stays closed longer than your retention period, the days in between are deleted by Claude Code before the plugin ever gets a chance to see them, and that gap is unrecoverable. If you use Obsidian less than daily, increase "Claude data retention (days)" in Settings to widen the safety margin.
 
@@ -426,6 +435,23 @@ MIT License — see the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### v2.6.0 — December 2026
+
+The daily archive filed every day one day too early. That was our mistake, and it is the main fix in this release. On top: archive days that were cut short are completed, the dashboard shows all tokens since recording began, and the subtitle under This Session is right now. If more than one computer writes into the same vault, update all of them: a computer still on 2.5 keeps filing days one day early, and the two versions get in each other's way.
+
+**Fixed**
+
+- **Archive days were filed one day too early.** The plugin named each archive file after the UTC date of local midnight. East of UTC that is still the day before, so the file for 25 November was called `2026-11-24.md`. When reading the archive back, the plugin took the date in the file as UTC midnight, which west of UTC is the evening before. In every time zone except UTC+0, every day older than Claude Code keeps its logs therefore showed one day early in the dashboard, the report and the calendar. With Claude Code's default of 30 days, that was everything older than a month. That was our mistake. Archive files are now named after the local day and carry a marker that says so. On its first start, 2.6 moves your existing files to the day they really hold, newest first, and tells you how many it moved. The move can be interrupted at any point without losing a day; the next start simply carries on. The oldest file of every run of consecutive days is left over with its contents already copied a day on; it goes to the trash, as set in Obsidian, and is not deleted for good. Files with a different name, such as a second copy left by a sync service, are not touched. We checked the move in eight time zones over two years and on a copy of our own archive: every day landed on the right date
+- **Archive days that were cut short stayed short.** Up to 2.5 a past day was final as soon as its archive file existed. If Claude Code wrote more for that day after the last refresh, for example with Obsidian already closed, the rest was missing for good. On our own machine one day held 1,866 tokens in the archive and 146,078 in the logs. Now a past day is written again whenever the logs hold more responses for it than the archive, and never when they hold fewer, so a day never shrinks
+- **The archive now counts inside the log window too, if it holds more.** Up to 2.5 the plugin took only the logs for every day Claude Code still keeps, even when they were incomplete, for example because a conversation was deleted. On our machine one day had 43 responses in the archive and none left in the logs. Now the source with more responses counts, in the dashboard, the report, the calendar and the sidebar total
+- **The subtitle under This Session was often wrong.** "spans multiple days" showed for every session that started before today, even if it ended on the same day. And "Started yesterday" was worked out in hours back from midnight, so a session from yesterday afternoon showed a date, and one from the afternoon before showed "yesterday". Now "Started yesterday" goes by the calendar day, and "spans multiple days" only shows when the session has responses on at least two calendar days, in all five languages
+- **The report could carry the previous day's date** between midnight and 1 a.m., for the same reason as the archive. The `date:` field of the report and the vault report is now the local date
+- **Two copies of the same archive day:** if a sync service left a second file for a day, for example when two computers write to the same vault, the plugin counted whichever it read last. Now the regular file counts. The archive stays an archive per computer: if two computers write into it, the one with more responses wins for a past day; the plugin does not add them up
+
+**Added**
+
+- **All tokens since recording began,** as a card at the end of the dashboard page: all tokens, counted tokens (input and output), responses and active days, then input, output, cache write and cache read, with the exact number on hover and the date of the first day with data. The total only reaches back as far as Claude Code's logs (`cleanupPeriodDays`) and the plugin's daily archive do; days Claude Code deleted before the archive saw them are missing, and so are days with the archive switched off. The card says so right next to the figures. Both key figures CSV exports have the same figures in nine new rows "... since recording began"
 
 ### v2.5.1 — November 2026
 
