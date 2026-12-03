@@ -36,6 +36,7 @@ Instead of relying on API access or external dashboards, Token Usage reads Claud
 - Built-in Help panel with a 21-entry glossary and cost reference, including "What counts toward a limit", "Activity heatmap", "Weekly reset" and "Archive & long-term data"
 - "← Back" button in the header returns from the glossary to the data view
 - Language selection — English, German, French, Italian, and Spanish (community translations welcome)
+- **Date format** (since 2.6.1) — numeric dates day first (31/12/2026, default), ISO 8601 (2026-12-31) or month first (12/31/2026), independent of the language
 - Command Palette integration for all major actions
 - No API key required — reads local files only
 - Local-first and privacy-friendly
@@ -242,9 +243,12 @@ A link at the bottom of the glossary opens the full documentation page at [lange
 The "Create Token Usage report" command (also available via the document icon in the sidebar header) writes a Markdown report file to your vault. The report covers:
 
 - Last action with all four token types
+- The current 5-hour window
 - Current session and today
-- 7-day and 30-day summaries
-- Cache efficiency ratio over 30 days
+- 7-day summary and a summary over your Report period (30 days, 60 days, 6 months or 12 months, see Settings)
+- Model distribution over 7 days
+- Cache efficiency over your Report period
+- A 7-day overview, one row per day
 
 The report path is configurable in Settings.
 
@@ -325,6 +329,7 @@ The order below matches the order on the settings page.
 | Setting | Default | Description |
 |---|---|---|
 | Language | English | Display language for the plugin UI. Switches immediately without restart. Available: English, Deutsch, Français, Italiano, Español |
+| Date format | Day first | How numeric dates are shown in the sidebar, the settings, the Markdown reports and the dashboard: Day first (31/12/2026), ISO 8601 (2026-12-31) or Month first (12/31/2026). Independent of the language. The report and the dashboard use it the next time they are created. Daily archive file names, frontmatter, CSV exports and times (24 h) stay as they are |
 | Weekly reset | detected automatically | The weekday and hour at which your weekly cap resets. The plugin reads this out of your own session history; the status line says whether the value was detected or set by hand. Only worth touching if detection has nothing to go on yet |
 | Report period | 30 days | How far back the dashboard and report look: 30 days, 60 days, 6 months, or 12 months. Beyond your Claude data retention, filled in from the daily archive |
 | Enable daily archive | On | Automatically writes a daily Markdown summary to your vault. Turn off if you don't want the plugin creating files |
@@ -365,8 +370,6 @@ Token Usage reads the JSONL files that Claude Code writes locally. When Anthropi
 
 We review Anthropic's release notes with each Claude Code update and adapt the plugin where needed. Significant compatibility changes are documented in the changelog.
 
-> **Note for Claude Code v2.1.196 (August 2026):** This update fixed a bug where parallel requests were double-counted in telemetry output. Sessions recorded before the fix may show slightly elevated values in the 30-day view. This resolves automatically as those sessions age out of the 30-day window — expected by approximately end of August 2026.
-
 ---
 
 **Version number in the sidebar footer shows an outdated version after an update.**
@@ -389,7 +392,7 @@ The footer shows "Claude 5h resets in: ~Xh Ym". The tilde (~) is intentional —
 
 **The archive backfills, but only what still exists on disk.**
 
-Claude Code deletes its own session files automatically — 30 days by default, or whatever you've set for `cleanupPeriodDays`. The plugin's archive (a small Markdown summary per day, written to a folder in your vault — see [Archive](#archive) below) exists to survive that deletion. Every time the plugin refreshes, it checks all days still available locally and backfills any day that doesn't have an archive file yet — including a first install (it archives your existing history immediately) and reopening after Obsidian was closed for a while. Since 2.6 it also completes a past day whose archive file holds fewer responses than the logs.
+Claude Code deletes its own session files automatically — 30 days by default, or whatever you've set for `cleanupPeriodDays`. The plugin's archive (a small Markdown summary per day, written to a folder in your vault — see [Archive](#archive) above) exists to survive that deletion. Every time the plugin refreshes, it checks all days still available locally and backfills any day that doesn't have an archive file yet — including a first install (it archives your existing history immediately) and reopening after Obsidian was closed for a while. Since 2.6 it also completes a past day whose archive file holds fewer responses than the logs.
 
 The limit is physical, not a bug: the archive can only save what's still on disk at the moment it runs. If Obsidian stays closed longer than your retention period, the days in between are deleted by Claude Code before the plugin ever gets a chance to see them, and that gap is unrecoverable. If you use Obsidian less than daily, increase "Claude data retention (days)" in Settings to widen the safety margin.
 
@@ -435,6 +438,16 @@ MIT License — see the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### v2.6.1 — December 2026
+
+A new setting for how numeric dates are shown. Read month first, 01/12 is 12 January, while the plugin means 1 December. Thanks to Jeff Shurtliff ([@jeffshurtliff](https://github.com/jeffshurtliff)) for suggesting this in [issue #2](https://github.com/beolatn/TokenUsage/issues/2), with every place a date shows up already listed.
+
+**Added**
+
+- **Date format setting,** right below Language and independent of it: **Day first** (31/12/2026, the default), **ISO 8601** (2026-12-31) or **Month first** (12/31/2026). It applies to the sidebar (This Session subtitle, calendar tooltip, day names in the timeline), the settings (weekly reset date), the Markdown report and vault report, and all three dashboard tabs: snapshot time, daily charts, weekly chart, top sessions, rate limits, the 7-day overview, last action and first and last active per project. The report and the dashboard use it the next time they are created
+- **With the default nothing changes.** Every date looks exactly as before, including the few places that follow the language setting. We checked this character for character against the previous output in six time zones
+- **What stays as it is:** daily archive file names, the frontmatter `date` and `updated` fields, CSV exports, day note keys and sorting. Times stay 24 h, and dates written with a month name, such as the first day in "Since recording began", are unambiguous and unchanged
 
 ### v2.6.0 — December 2026
 

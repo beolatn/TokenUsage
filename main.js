@@ -107,6 +107,8 @@ const DEFAULT_SETTINGS = {
   archiveEnabled: true,
   reportPeriodDays: 30,
   language:       'en',
+  // 2.6.1: how numeric dates are shown, 'dmy' (day first, the format before 2.6.1), 'iso' or 'mdy'.
+  dateFormat:     'dmy',
   // sidebarMode removed in v2.0 — Classic is gone, NextGen is the only sidebar. The stale
   // 'classic'/'nextgen' value in existing users' data.json is simply ignored from here on;
   // no migration needed because nothing reads the field any more.
@@ -317,6 +319,11 @@ const STRINGS = {
     rowCRead:         'C.Read',
     settingLang:      'Language',
     settingLangDesc:  'Display language for the plugin UI. Takes effect immediately.',
+    settingDateFormat:     'Date format',
+    settingDateFormatDesc: 'How numeric dates are shown in the sidebar, the report and the dashboard. The report and the dashboard use it the next time they are created. Daily archive file names, frontmatter and CSV exports stay as they are.',
+    dateFmtDmy: 'Day first',
+    dateFmtIso: 'ISO 8601',
+    dateFmtMdy: 'Month first',
     settingRefresh:   'Auto-refresh interval (seconds)',
     settingRefreshDesc: 'Fallback polling interval. The file watcher picks up new Claude responses by itself, within 30 seconds at the latest. This is only the backup.',
     settingReport:    'Report path in vault',
@@ -461,6 +468,11 @@ const STRINGS = {
     rowCRead:         'C.Read',
     settingLang:      'Sprache',
     settingLangDesc:  'Anzeigesprache für die Plugin-Oberfläche. Funktioniert ohne Neustart.',
+    settingDateFormat:     'Datumsformat',
+    settingDateFormatDesc: 'So erscheinen Datumsangaben in Ziffern in der Seitenleiste, im Report und im Dashboard. Report und Dashboard übernehmen es beim nächsten Erstellen. Dateinamen im täglichen Archiv, Frontmatter und CSV-Exporte bleiben unverändert.',
+    dateFmtDmy: 'Tag zuerst',
+    dateFmtIso: 'ISO 8601',
+    dateFmtMdy: 'Monat zuerst',
     settingRefresh:   'Automatisches Aktualisierungsintervall (in Sekunden)',
     settingRefreshDesc: 'Fallback-Abfrageintervall. Der Datei-Watcher erkennt neue Claude-Antworten von selbst, spätestens nach 30 Sekunden. Dies ist nur die Absicherung. Normalerweise muss hier nichts geändert werden.',
     settingReport:    'Report-Pfad im Vault',
@@ -694,6 +706,11 @@ const STRINGS = {
     rowCRead:         'C.Read',
     settingLang:      'Langue',
     settingLangDesc:  'Langue d\'affichage de l\'interface du plugin. Prend effet immédiatement.',
+    settingDateFormat:     'Format de date',
+    settingDateFormatDesc: 'Affichage des dates en chiffres dans la barre latérale, le rapport et le tableau de bord. Le rapport et le tableau de bord l\'appliquent à leur prochaine création. Les noms de fichiers de l\'archive quotidienne, le frontmatter et les exports CSV restent inchangés.',
+    dateFmtDmy: 'Jour d\'abord',
+    dateFmtIso: 'ISO 8601',
+    dateFmtMdy: 'Mois d\'abord',
     settingRefresh:   'Intervalle d\'actualisation automatique (secondes)',
     settingRefreshDesc: 'Intervalle d\'interrogation de secours. La surveillance des fichiers détecte d\'elle-même les nouvelles réponses de Claude, au plus tard après 30 secondes. Ceci n\'est que la solution de secours.',
     settingReport:    'Chemin du rapport dans le vault',
@@ -927,6 +944,11 @@ const STRINGS = {
     rowCRead:         'C.Read',
     settingLang:      'Lingua',
     settingLangDesc:  'Lingua di visualizzazione per l\'interfaccia del plugin. Ha effetto immediato.',
+    settingDateFormat:     'Formato data',
+    settingDateFormatDesc: 'Come vengono mostrate le date in cifre nella barra laterale, nel report e nella dashboard. Report e dashboard lo applicano alla prossima creazione. I nomi dei file dell\'archivio giornaliero, il frontmatter e le esportazioni CSV restano invariati.',
+    dateFmtDmy: 'Prima il giorno',
+    dateFmtIso: 'ISO 8601',
+    dateFmtMdy: 'Prima il mese',
     settingRefresh:   'Intervallo di aggiornamento automatico (secondi)',
     settingRefreshDesc: 'Intervallo di polling di riserva. Il monitoraggio dei file rileva da solo le nuove risposte di Claude, al più tardi dopo 30 secondi. Questa è solo la soluzione di riserva.',
     settingReport:    'Percorso del report nel vault',
@@ -1163,6 +1185,11 @@ const STRINGS = {
     rowCRead:         'C.Lectura',
     settingLang:      'Idioma',
     settingLangDesc:  'Idioma de la interfaz del plugin. Se aplica de inmediato.',
+    settingDateFormat:     'Formato de fecha',
+    settingDateFormatDesc: 'Cómo se muestran las fechas en cifras en la barra lateral, el informe y el panel. El informe y el panel lo aplican la próxima vez que se crean. Los nombres de archivo del archivo diario, el frontmatter y las exportaciones CSV no cambian.',
+    dateFmtDmy: 'Día primero',
+    dateFmtIso: 'ISO 8601',
+    dateFmtMdy: 'Mes primero',
     settingRefresh:   'Intervalo de actualización automática (segundos)',
     settingRefreshDesc: 'Intervalo de sondeo de reserva. El vigilante de archivos detecta por sí solo las nuevas respuestas de Claude, a más tardar en 30 segundos. Esto es solo el respaldo.',
     settingReport:    'Ruta del informe en el vault',
@@ -1674,7 +1701,7 @@ function sessionSubtitle(startTs, endTs, nowTs) {
   const y = new Date(todayMid); y.setDate(y.getDate() - 1);
   const base = startDay === dayStart(y)
     ? t('startedYesterday')
-    : t('startedDate', start.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }));
+    : t('startedDate', fmtDate(startTs, 'short'));
   const spans = endTs != null && dayStart(new Date(endTs)) !== startDay;
   return spans ? `${base} · ${t('spansDays')}` : base;
 }
@@ -1699,6 +1726,38 @@ function archiveDayTs(raw, isLocal) {
 // still formats with a fixed 'en-GB' on purpose — only the calendar is user-language-aware.
 function localeFor(lang) {
   return { en: 'en-GB', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', es: 'es-ES' }[lang] || 'en-GB';
+}
+
+// Numeric date format (2.6.1, GitHub issue #2, 01.12.2026). Read as month first, 01/12 is
+// 12 January, so numeric dates can now be shown day first (default, the format the plugin has
+// always used), as ISO 8601 or month first. Only the display changes: archive file names, the
+// frontmatter `date` and `updated` fields, CSV exports and day-note keys keep their format, and
+// times stay 24 h. Dates with a month name are unambiguous and stay as they are. With the
+// default, every spot shows exactly what it showed before 2.6.1, including the few that follow
+// the language setting. The dashboard script carries its own copy of fmtDate (fD), kept identical.
+const DATE_FORMATS = ['dmy', 'iso', 'mdy'];
+let _dateFmt = 'dmy';
+function setDateFormat(f) { _dateFmt = DATE_FORMATS.includes(f) ? f : 'dmy'; }
+function isDefaultDateFormat() { return _dateFmt === 'dmy'; }
+// kind 'full' = with year (31/12/2026, 2026-12-31, 12/31/2026),
+// kind 'short' = day and month only (31/12, 12-31, 12/31). Local time.
+function fmtDate(ts, kind, f) {
+  const d  = new Date(ts);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yy = String(d.getFullYear());
+  const fm = f || _dateFmt;
+  if (fm === 'iso') return kind === 'short' ? `${mm}-${dd}` : `${yy}-${mm}-${dd}`;
+  if (fm === 'mdy') return kind === 'short' ? `${mm}/${dd}` : `${mm}/${dd}/${yy}`;
+  return kind === 'short' ? `${dd}/${mm}` : `${dd}/${mm}/${yy}`;
+}
+// Date plus 24 h time: 'full' adds HH:mm:ss (31/12/2026, 14:05:09), 'short' adds HH:mm
+// (31/12, 14:05). Same shape en-GB toLocaleString gave before 2.6.1.
+function fmtDateTime(ts, kind, f) {
+  const d = new Date(ts);
+  const p = n => String(n).padStart(2, '0');
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}` + (kind === 'short' ? '' : `:${p(d.getSeconds())}`);
+  return `${fmtDate(ts, kind, f)}, ${time}`;
 }
 
 // When the weekly cap resets. Set by calibration (v2.0) — read from the plugin settings into
@@ -1997,8 +2056,7 @@ function computeRateLimitEstimates(rateLimitEvents, entries30sorted, now, anchor
       .filter(e => e.timestamp >= wStart && e.timestamp < wEnd)
       .reduce((s, e) => s + billedEntry(e), 0);
     const hitWeekly = rlEvents.some(r => r.type === 'weekly' && r.timestamp >= wStart && r.timestamp < wEnd);
-    const wLabel = new Date(wStart).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' })
-      + '–' + new Date(wEnd - 86_400_000).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' });
+    const wLabel = fmtDate(wStart, 'short') + '–' + fmtDate(wEnd - 86_400_000, 'short');
     weekBuckets.push({ label: wLabel, tokens: wTok, hitWeekly });
   }
   const weeklyHitWks = weekBuckets.filter(w => w.hitWeekly && w.tokens > 0);
@@ -2223,7 +2281,7 @@ function groupByDay(entries, nDays) {
     const agg  = aggregate(entries.filter(e => e.timestamp >= from && e.timestamp < to));
     result.push({
       label:   new Date(from).toLocaleDateString('en-GB', { weekday: 'short' }).slice(0, 2),
-      date:    new Date(from).toLocaleDateString('en-GB'),
+      date:    fmtDate(from, 'full'),
       isToday: i === 0,
       total:   agg.billed,
       input:   agg.input,
@@ -3497,7 +3555,8 @@ class AnthropicUsageView extends obsidian.ItemView {
       // add/edit a personal note, regardless of whether it has usage data.
       // Tooltip layout: line 1 is date + token usage, line 2+ is the note, wrapped at ~30
       // chars so a long personal note doesn't render as one unstructured strip (Björn, 24.09.2026).
-      const dateLabel = new Date(c.ts).toLocaleDateString(loc);
+      // 2.6.1: the default keeps the language's own short date, any other format is set explicitly.
+      const dateLabel = isDefaultDateFormat() ? new Date(c.ts).toLocaleDateString(loc) : fmtDate(c.ts, 'full');
       const usageLine = [dateLabel];
       if (verdict !== null) usageLine.push(fmtTokens(total));
       const lines = [usageLine.join(' · ')];
@@ -3766,7 +3825,9 @@ class AnthropicUsageView extends obsidian.ItemView {
         cls:  'au-tl-dow' + (ds.getTime() === todayMid ? ' is-today' : ''),
         text: dow(ds.getTime()),
       });
-      lbl.title = ds.toLocaleDateString(loc, { weekday: 'long', day: '2-digit', month: '2-digit' });
+      lbl.title = isDefaultDateFormat()
+        ? ds.toLocaleDateString(loc, { weekday: 'long', day: '2-digit', month: '2-digit' })
+        : ds.toLocaleDateString(loc, { weekday: 'long' }) + ' ' + fmtDate(ds.getTime(), 'short');
 
       const cells = row.createEl('div', { cls: 'au-tl-cells' });
       for (let c = 0; c < 12; c++) {
@@ -4411,7 +4472,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       }
       const day = {
         ts:    dTs,
-        label: new Date(dTs).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }),
+        label: fmtDate(dTs, 'short'),
         Haiku:  mt.Haiku  || 0,
         Sonnet: mt.Sonnet || 0,
         Opus:   mt.Opus   || 0,
@@ -4518,7 +4579,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       if (from < liveFloorTs) {
         out.push(archiveByTs.get(from) || {
           ts: from,
-          label: new Date(from).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }),
+          label: fmtDate(from, 'short'),
           Haiku: 0, Sonnet: 0, Opus: 0, Fable: 0, Other: 0,
           input: 0, output: 0, total: 0, reqs: 0, cacheCreate: 0, cacheRead: 0,
           byRoot: {},
@@ -4554,7 +4615,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       if (archived && archived.reqs > reqs) { out.push(archived); continue; }
       out.push({
         ts: from,
-        label: new Date(from).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }),
+        label: fmtDate(from, 'short'),
         ...byM, total: Object.values(byM).reduce((a, b) => a + b, 0),
         billed: billedOf({ input, output, cacheCreate, cacheRead }),
         input, output, reqs, cacheCreate, cacheRead,
@@ -4644,7 +4705,10 @@ class AnthropicUsageView extends obsidian.ItemView {
   _buildReportContent() {
     const d   = this.data;
     const now = d.updatedAt;
-    const ts  = now.toLocaleString('en-GB');
+    // 2.6.1: the frontmatter `updated` keeps its fixed format (a stored value, the date format
+    // setting is display only), the visible line follows the setting.
+    const ts  = now.toLocaleString('en-GB'); // frontmatter `updated`, fixed format (2.6.1)
+    const tsShown = fmtDateTime(now, 'full');
     const fmt = (n) => fmtTokens(n);
     const lines = [];
 
@@ -4653,14 +4717,14 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push(`date: ${localDateStr(now)}`);
     lines.push(`updated: "${ts}"`);
     lines.push('---', '', '# Token Usage Report', '');
-    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${ts}`, '');
+    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}`, '');
 
     if (d.lastAction) {
       const la = d.lastAction;
       lines.push('## Last Action', '');
       lines.push('| | |', '|---|---|');
       lines.push(`| Model | \`${la.model}\` |`);
-      lines.push(`| Timestamp | ${new Date(la.timestamp).toLocaleString('en-GB')} |`);
+      lines.push(`| Timestamp | ${fmtDateTime(la.timestamp, 'full')} |`);
       lines.push(`| Input | ${fmt(la.usage.input_tokens)} |`);
       lines.push(`| Output | ${fmt(la.usage.output_tokens)} |`);
       lines.push(`| Cache Write | ${fmt(la.usage.cache_creation_input_tokens)} |`);
@@ -4752,7 +4816,8 @@ class AnthropicUsageView extends obsidian.ItemView {
   _buildVaultReportContent() {
     const d   = this.data;
     const now = d.updatedAt;
-    const ts  = now.toLocaleString('en-GB');
+    const ts  = now.toLocaleString('en-GB'); // frontmatter `updated`, fixed format (2.6.1)
+    const tsShown = fmtDateTime(now, 'full');
     const fmt = (n) => fmtTokens(n);
     const reportPeriodDays = d.reportPeriodDays || 30;
     const days = this._buildDayRange(reportPeriodDays);
@@ -4764,14 +4829,14 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push(`date: ${localDateStr(now)}`);
     lines.push(`updated: "${ts}"`);
     lines.push('---', '', '# Vault Token Usage — Projects', '');
-    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${ts}. Covers the last ${reportPeriodDays} days (Settings → Report period).`, '');
+    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}. Covers the last ${reportPeriodDays} days (Settings → Report period).`, '');
 
     lines.push('## Overview', '');
     if (overview.length > 0) {
       lines.push('| Vault | Tokens | % | Active Days | First Active | Last Active |', '|---|---|---|---|---|---|');
       for (const p of overview) {
-        const first = new Date(p.firstTs).toLocaleDateString('en-GB');
-        const last  = new Date(p.lastTs).toLocaleDateString('en-GB');
+        const first = fmtDate(p.firstTs, 'full');
+        const last  = fmtDate(p.lastTs, 'full');
         lines.push(`| ${p.label} | ${fmt(p.tokens)} | ${p.pct}% | ${p.activeDays} | ${first} | ${last} |`);
       }
     } else {
@@ -4885,7 +4950,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       .sort((a, b) => b.tokens - a.tokens).slice(0, 10)
       .map(s => ({
         ...s,
-        start:   new Date(s.first).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }),
+        start:   fmtDateTime(s.first, 'short'),
         primary: Object.entries(s.models).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Other',
       }));
 
@@ -4957,10 +5022,11 @@ class AnthropicUsageView extends obsidian.ItemView {
       report: reportPayload,
       projects: this._computeProjectOverview(allDays),
       lifetime: this._lifetimeTotals(), // 2.6: tokens since recording began
+      dateFormat: _dateFmt, // 2.6.1: for the dates the dashboard script formats itself (fD)
     }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
     return this._dashHtml({
-      generated: now.toLocaleString('en-GB'),
+      generated: fmtDateTime(now, 'full'),
       version:   this.plugin.manifest.version,
       safeJson,
     });
@@ -4993,7 +5059,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     return {
       lastAction: la ? {
         model: la.model,
-        timestamp: new Date(la.timestamp).toLocaleString('en-GB'),
+        timestamp: fmtDateTime(la.timestamp, 'full'),
         input: fmt(la.usage.input_tokens), output: fmt(la.usage.output_tokens),
         cacheCreate: fmt(la.usage.cache_creation_input_tokens), cacheRead: fmt(la.usage.cache_read_input_tokens),
       } : null,
@@ -5280,6 +5346,9 @@ function esc(v){ return String(v === null || v === undefined ? '' : v).replace(/
 var C={Haiku:'#0D9488',Sonnet:'#4A90E2',Opus:'#EC4899',Fable:'#A855F7',Other:'#6B7280'};
 var VERDICT_HEX={good:'#0CA30C',warn:'#FAB219',bad:'#D03B3B',neutral:'#6B7280'};
 function fN(n){if(!n)return'0';if(n>=1e9)return(n/1e9).toFixed(2)+'B';if(n>=1e6)return(n/1e6).toFixed(2)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'K';return String(n);}
+// 2.6.1: copy of fmtDate() in the plugin above, must stay identical. D.dateFormat is 'dmy'
+// (day first, default), 'iso' or 'mdy'. kind 'full' with year, 'short' day and month only.
+function fD(ts,kind){var d=new Date(ts),p=function(n){return(n<10?'0':'')+n;},dd=p(d.getDate()),mm=p(d.getMonth()+1),yy=String(d.getFullYear()),f=D.dateFormat||'dmy';if(f==='iso')return kind==='short'?mm+'-'+dd:yy+'-'+mm+'-'+dd;if(f==='mdy')return kind==='short'?mm+'/'+dd:mm+'/'+dd+'/'+yy;return kind==='short'?dd+'/'+mm:dd+'/'+mm+'/'+yy;}
 Chart.defaults.color='#94a3b8';Chart.defaults.borderColor='rgba(255,255,255,0.07)';
 
 function showTab(name){
@@ -5693,7 +5762,7 @@ function applyPeriod(nStr){
   RL.events.forEach(function(ev) {
     var tr  = document.createElement('tr');
     var dt  = new Date(ev.timestamp);
-    var dStr = dt.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' });
+    var dStr = fD(ev.timestamp, 'short');
     var tStr = dt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
     var col  = ev.type === 'weekly' ? '#D03B3B' : '#FAB219';
     var tok = ev.type === 'weekly'
@@ -6052,8 +6121,8 @@ function projectsOverviewTable(){
 
   var render = (otherRow ? shown.concat([otherRow]) : shown);
   var body = render.map(function(p){
-    var first = new Date(p.firstTs).toLocaleDateString('en-GB', {day:'2-digit',month:'2-digit',year:'numeric'});
-    var last  = new Date(p.lastTs).toLocaleDateString('en-GB', {day:'2-digit',month:'2-digit',year:'numeric'});
+    var first = fD(p.firstTs, 'full');
+    var last  = fD(p.lastTs, 'full');
     if (p._isOther) {
       return '<tr class="proj-other-row"><td>'+esc(p.label)+'</td><td style="color:#cbd5e1;font-weight:600">'+fN(p.tokens)+'</td><td>'+esc(p.pct)+'%</td><td>'+esc(p.activeDays)+'</td><td>'+first+'</td><td>'+last+'</td></tr>';
     }
@@ -6248,6 +6317,28 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
         });
         refreshUI(); // refresh settings labels too
       }));
+  // ── Date format (2.6.1, GitHub issue #2) ──────────────────────────────────────
+  // Separate from the language on purpose: a user may want English labels with ISO dates.
+  // Each option shows a sample (31 December, unambiguous in every format).
+  const sampleTs = new Date(2026, 11, 31).getTime();
+  new obsidian.Setting(containerEl)
+    .setName(t('settingDateFormat'))
+    .setDesc(t('settingDateFormatDesc'))
+    .addDropdown(dd => dd
+      .addOption('dmy', `${t('dateFmtDmy')} (${fmtDate(sampleTs, 'full', 'dmy')})`)
+      .addOption('iso', `${t('dateFmtIso')} (${fmtDate(sampleTs, 'full', 'iso')})`)
+      .addOption('mdy', `${t('dateFmtMdy')} (${fmtDate(sampleTs, 'full', 'mdy')})`)
+      .setValue(DATE_FORMATS.includes(plugin.settings.dateFormat) ? plugin.settings.dateFormat : 'dmy')
+      .onChange(async v => {
+        plugin.settings.dateFormat = v;
+        setDateFormat(v);
+        await plugin.saveSettings();
+        // refresh() not render(): day labels are built when the figures are computed.
+        app.workspace.getLeavesOfType(VIEW_TYPE).forEach(l => {
+          if (l.view instanceof AnthropicUsageView) l.view.refresh();
+        });
+        refreshUI(); // the weekly reset date in the settings follows the format too
+      }));
   // ── Weekly reset calibration (v2.0) ───────────────────────────────────────────
   // A one-off setup step: run /usage in Claude Code, read your own weekly reset, enter it here.
   // Everything week-shaped in the plugin hangs off this moment — the billing-week bar, the
@@ -6258,7 +6349,11 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
   const calAuto   = plugin.settings.weeklyResetSource === 'auto';
   const calFeed   = plugin.settings.weeklyResetSource === 'feed';
   const dFmt      = { day: '2-digit', month: '2-digit', year: 'numeric' };
-  const calFrom   = new Date(plugin.settings.weeklyResetFrom || plugin.settings.weeklyResetSetAt).toLocaleDateString(localeFor(_lang), dFmt);
+  // 2.6.1: the default keeps the language's own date, any other date format is set explicitly.
+  const calDate   = (ts) => isDefaultDateFormat()
+    ? new Date(ts).toLocaleDateString(localeFor(_lang), dFmt)
+    : fmtDate(new Date(ts).getTime(), 'full');
+  const calFrom   = calDate(plugin.settings.weeklyResetFrom || plugin.settings.weeklyResetSetAt);
   const calSetting = new obsidian.Setting(containerEl)
     .setName(t('settingReset'))
     .setDesc(!calDone
@@ -6267,7 +6362,7 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
         ? t('settingResetFeed', calFrom)
         : calAuto
           ? t('settingResetAuto', calFrom)
-          : t('settingResetDone', new Date(plugin.settings.weeklyResetSetAt).toLocaleDateString(localeFor(_lang), dFmt)));
+          : t('settingResetDone', calDate(plugin.settings.weeklyResetSetAt)));
 
   // Visual state, not just wording: a calibrated setting gets a green check and a muted,
   // confirming description; an uncalibrated one gets an amber dot. The point is that a user
@@ -6423,6 +6518,11 @@ class AnthropicUsageSettingTab extends obsidian.PluginSettingTab {
 // with each release that has user-facing highlights worth surfacing (skip pure bugfix
 // releases — see AnthropicUsagePlugin._maybeShowWhatsNew()).
 const WHATS_NEW_HIGHLIGHTS = {
+  '2.6.1': [
+    'New setting: Date format. Numeric dates in the sidebar, the report and the dashboard can now be shown day first (31/12/2026, as before), as ISO 8601 (2026-12-31) or month first (12/31/2026). Day first stays the default, so nothing changes unless you pick another format. Daily archive file names, frontmatter and CSV exports keep their format.',
+
+    'Thanks to jeffshurtliff for suggesting this on GitHub, with every place a date shows up already listed.',
+  ],
   '2.6.0': [
     'Days in the daily archive were filed one day too early. The plugin named each file after the UTC date of local midnight, which east of UTC is still the day before, and west of UTC it read the dates back a day early. So every day older than Claude Code keeps its logs showed one day early in the dashboard, the report and the calendar. That was our mistake. On its first start 2.6 moves your archive files to the day they really hold and tells you how many it moved.',
 
@@ -6657,8 +6757,8 @@ class AnthropicUsagePlugin extends obsidian.Plugin {
       (s.weeklyResetSource === 'auto' || s.weeklyResetSource === 'feed') ? s.weeklyResetAt : null,
     );
   }
-  async loadSettings(raw)  { this.settings = Object.assign({}, DEFAULT_SETTINGS, raw); _lang = this.settings.language || 'en'; this._applyReset(); }
-  async saveSettings()  { await this.saveData(this.settings); _lang = this.settings.language || 'en'; this._applyReset(); }
+  async loadSettings(raw)  { this.settings = Object.assign({}, DEFAULT_SETTINGS, raw); _lang = this.settings.language || 'en'; setDateFormat(this.settings.dateFormat); this._applyReset(); }
+  async saveSettings()  { await this.saveData(this.settings); _lang = this.settings.language || 'en'; setDateFormat(this.settings.dateFormat); this._applyReset(); }
 }
 
 module.exports = AnthropicUsagePlugin;
