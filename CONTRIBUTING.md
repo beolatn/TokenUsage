@@ -28,12 +28,12 @@ Open an issue with a short description of what you want and why it would be usef
 ## Notes
 
 - This plugin has no build step — `main.js` is vanilla JavaScript, edited directly
-- All UI text, comments, and documentation are in English
+- Code comments and documentation are in English. Text in the sidebar comes in five languages (English, German, French, Italian, Spanish) and sits in the `STRINGS` object in `main.js`; if you add text, English is enough and I take care of the rest
 - Please keep pull requests focused: one fix or feature per PR makes review faster
 
 ## Translations
 
-Translations into other languages are planned. If you are a native speaker of French, Italian, or Spanish and would like to contribute, watch this repository — a dedicated issue will be opened when the translation infrastructure is ready.
+The sidebar is available in English, German, French, Italian and Spanish. If you are a native speaker and something sounds off, or you would like to add another language, open an issue or a pull request. All texts are in the `STRINGS` object in `main.js`.
 
 ## Questions
 

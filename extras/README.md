@@ -2,7 +2,7 @@
 
 Token Usage works without anything in this folder. It reads Claude Code's session logs and counts your tokens. The two scripts here add something the logs do not contain: the **official percentages** of your plan, the same numbers Claude Code shows in `/usage`. Since 2.5 they are the only source of limit percentages in the plugin: without them the 5-hour and week rings stay grey and show counted tokens and the time to the reset.
 
-*Updated for 2.5 (October 2026): up to 2.1 the plugin estimated limits from your own hits and used the feed to correct that estimate. Measured against the official values, the 5-hour estimate was off by 36 points on average, so the plugin no longer estimates. This guide describes the 2.5 behaviour.*
+*Updated for 2.5 (October 2026): up to 2.1 the plugin estimated limits from your own hits and used the feed to correct that estimate. Measured against the official values, the 5-hour estimate was off by 36 points on average, so the plugin no longer estimates. This guide describes the behaviour since 2.5. Since 3.0 the plugin also recognises a reset ahead of time and keeps a copy of the readings in your archive.*
 
 This guide explains what you gain, what you need, which of the two scripts fits the way you work, how to set it up on Windows, macOS and Linux, how to check that it works, and how to remove it again.
 
@@ -30,7 +30,7 @@ This guide explains what you gain, what you need, which of the two scripts fits 
 | Weekly ring | Grey: tokens this week and time to the reset | The official percentage, carried forward between readings with your counted tokens and labelled "projected" |
 | Weekly reset | From your weekly-limit message, once you have hit the cap | From the feed, to the minute, also across daylight saving |
 
-A real example from the author's own data, 27 October 2026: at 13:10 the plugin carried the week forward from an official 24% to about 28%; the next official reading six minutes later said 29%.
+A real example from my own data, 27 October 2026: at 13:10 the plugin carried the week forward from an official 24% to about 28%; the next official reading six minutes later said 29%.
 
 ## Requirements
 
@@ -74,7 +74,7 @@ Windows (use forward slashes, `~` is not always expanded):
 
 **3. Restart Claude Code.** The status line at the bottom should read `5h 12% | week 34%` with your own numbers.
 
-**Already using a status line of your own?** Keep it. Copy the logging part of our script (everything that builds `rec` and appends it to `ratelimit-log.jsonl`) into yours. The plugin only needs the JSON lines in exactly the format described [below](#file-format).
+**Already using a status line of your own?** Keep it. Copy the logging part of my script (everything that builds `rec` and appends it to `ratelimit-log.jsonl`) into yours. The plugin only needs the JSON lines in exactly the format described [below](#file-format).
 
 ## Option B: scheduled poll
 
@@ -87,7 +87,7 @@ The script [`ratelimit-poll.js`](ratelimit-poll.js) asks Claude Code once, witho
 - **Fixed times: not too often.** Three times a day is plenty for the week, which the plugin carries forward between readings. The 5-hour ring only shows a reading from the current window, so with three polls a day it is grey most of the time; that is the honest state, not an error.
 - **Or only while you work (since 2.5, recommended for the 5-hour ring).** Started with `--only-when-active`, the script first checks whether Claude Code wrote to its session logs in the last 20 minutes (`--only-when-active=30` for 30 minutes) and otherwise exits without a request. While you work a 5-hour window is open anyway, so the poll practically never opens one of its own, and you can schedule it every hour. The 5-hour ring then shows an official value from the current hour most of the time you work. Each run while active is one tiny request; idle runs cost nothing.
 - **Every hour is enough** (since 2.5.1). Up to 2.5.0 this guide suggested every 30 minutes. That is twice the requests and, on Windows, twice the console windows, for a reading that is at most half an hour fresher. If you want it anyway, set the interval to 30 minutes.
-- **Windows: without a console window** (since 2.5.1). `node.exe` is a console program, so Task Scheduler opens a console window on every run, even on runs that ask nothing. Up to 2.5.0 our commands below did exactly that, every 30 minutes. Started through `conhost.exe --headless`, the run stays invisible. We tested this on Windows 11. Two things you should know: Microsoft does not document this switch, and some security software reports hidden console starts as suspicious. If yours does, or the task stops working, use the plain start shown under the commands and accept the short window.
+- **Windows: without a console window** (since 2.5.1). `node.exe` is a console program, so Task Scheduler opens a console window on every run, even on runs that ask nothing. Up to 2.5.0 my commands below did exactly that, every 30 minutes. Started through `conhost.exe --headless`, the run stays invisible. I tested this on Windows 11. Two things you should know: Microsoft does not document this switch, and some security software reports hidden console starts as suspicious. If yours does, or the task stops working, use the plain start shown under the commands and accept the short window.
 - **It tries once more after a timeout** (since 2.5). A run right after the computer wakes from sleep often has no network yet, so the script waits a minute and tries again, once.
 
 **1. Copy the script** to `~/.claude/ratelimit-poll.js` (Windows: `C:\Users\<you>\.claude\ratelimit-poll.js`).
@@ -178,16 +178,17 @@ On Linux the home folder is usually `/home/<you>`. On macOS you can use launchd 
 ## How the plugin uses the readings
 
 - **Window start:** every reading carries the moment the current 5-hour window resets. The window is the five hours before that, so the plugin knows the real start even if the window was opened somewhere it cannot see.
-- **5-hour ring:** shows the latest reading only while its window is still open, with the time of the reading and the tokens counted since. Within a window the official value can only rise, so it is a lower bound. Nothing is carried forward: how fast a window fills depends mostly on how much context a session carries, which the logs cannot tell reliably. A reading from an earlier window is not shown.
+- **5-hour ring:** shows the latest reading only while its window is still open, with the time of the reading and the tokens counted since. Within a window the official value can only rise, so it is a lower bound, unless Anthropic clears your limits ahead of time. Nothing is carried forward: how fast a window fills depends mostly on how much context a session carries, which the logs cannot tell reliably. A reading from an earlier window is not shown.
 - **Weekly ring:** shows the latest reading of the current week. Between readings it is carried forward with your counted tokens against the weekly limit the readings imply (tokens of the week up to a reading divided by its percentage, from readings of 10% upwards; below that the whole-number rounding is too coarse) and labelled "projected". After a weekly reset without a new reading it carries on from 0% with last week's limit, labelled "projected since reset".
 - **Usage credits:** with usage credits you can keep working after the weekly limit. Readings at 100% or more, and anything after them in the same week, are not used for the weekly limit; a week at 100% shows the official value without carrying it forward.
 - **Weekly reset:** taken from the reading as an exact moment, so it stays right across daylight saving.
+- **A reset ahead of time** (since 3.0): when Anthropic clears your limits early, the percentage falls while the reset times stay the same. The plugin notices that between two readings and works out the weekly limit from what came after.
 - **Further windows:** if Anthropic reports more than the 5-hour window and the week (for example a separate weekly limit for one model), both scripts record it under `more` and the plugin shows it under the rings, as reported.
 - **No feed for a while:** without a fitting reading the rings go grey again and show counted tokens and the time to the reset. Nothing is estimated in between.
 
 ## Known limits
 
-- **The weekly projection counts input and output only.** Officially, cache writes also count (cache reads a little). Over a week this evens out well (1.2 points off on average in our measurement), but a large cache rebuild shows up fully only with the next reading.
+- **The weekly projection counts input and output only.** Officially, cache writes also count (cache reads a little). Over a week this evens out well (1.2 points off on average in my measurement), but a large cache rebuild shows up fully only with the next reading.
 - **Readings only exist when a script runs:** while a status line is shown (Option A) or at the scheduled times (Option B).
 - **Whole percentages:** the official figures come rounded. One percent of a 5-hour window can be a few thousand tokens.
 
@@ -201,19 +202,19 @@ On Linux the home folder is usually `/home/<you>`. On macOS you can use launchd 
 | Poll: "Claude Code CLI not found" | `claude` not on the PATH of the scheduled task | Set `CLAUDE_BIN` to the full path |
 | Poll: "No rate_limit_event in the output" | Not logged in, or logged in with an API key | Run `claude` once by hand and log in with your subscription |
 | 5-hour ring grey with "no reading in this window yet" | No reading since the current window opened | Normal between polls at fixed times. Run the poll once by hand, then refresh, or schedule it every hour with `--only-when-active` |
-| Windows: a console window opens on every poll | The task starts `node.exe` directly (our guide up to 2.5.0) | Switch to the hidden start, see "Already scheduled it with an earlier version of this guide?" |
+| Windows: a console window opens on every poll | The task starts `node.exe` directly (my guide up to 2.5.0) | Switch to the hidden start, see "Already scheduled it with an earlier version of this guide?" |
 | Windows: task with `--headless` does not run, or your security software reports it | The switch is not documented by Microsoft and may be blocked | Use the plain start and accept the short window |
 | Week ring grey with "no reading this week yet" | No reading since the weekly reset, and none last week either | Wait for the next reading or run the poll once by hand |
 
 ## Privacy
 
-Everything stays on your machine. Each line in `ratelimit-log.jsonl` contains a timestamp, the percentages with their reset times, and, from the status line, the Claude Code session ID and model ID. The plugin only reads this file; it never sends it anywhere and never runs the scripts itself. The poll sends one request to Claude (the prompt `ok`), exactly like any other Claude Code request.
+Everything stays on your machine. Each line in `ratelimit-log.jsonl` contains a timestamp, the percentages with their reset times, and, from the status line, the Claude Code session ID and model ID. The plugin only reads this file; it never sends it anywhere and never runs the scripts itself. Since 3.0, with the daily archive switched on, it also copies every reading unchanged into the `Limits` folder of your archive, including the session and model ID. If you sync your vault, that copy travels with it. The poll sends one request to Claude (the prompt `ok`), exactly like any other Claude Code request.
 
 ## Removing it again
 
 - **Option A:** remove the `statusLine` entry from `~/.claude/settings.json` and delete the script.
 - **Option B:** delete the task (Windows: `Unregister-ScheduledTask -TaskName 'TokenUsageLimitPoll'`) or the cron line, then delete the script.
-- **Optional:** delete `~/.claude/ratelimit-log.jsonl`. Without it the rings for the 5-hour window and the week stay grey and show counted tokens and the time to the reset.
+- **Optional:** delete `~/.claude/ratelimit-log.jsonl`. The copies in the `Limits` folder of your archive stay until you delete them yourself. Without it the rings for the 5-hour window and the week stay grey and show counted tokens and the time to the reset.
 
 ## File format
 

@@ -76,12 +76,25 @@
   align-items: center;
   gap: 7px;
   padding: 2px 8px 2px 5px;
-  border-radius: 6px;
+  /* Same height, corner radius, fill and shadow as Obsidian's buttons beside it (Björn,
+     14.12.2026, variant E). The badge used to be a 21 px outline against 30 px filled buttons;
+     equal height alone still looked off, because the filled buttons carry more weight. Fill and
+     shadow come from the theme's own button variables, so every theme matches. */
+  box-sizing: border-box;
+  height: var(--input-height, 30px);
+  border-radius: 4px;
+  box-shadow: var(--input-shadow, none);
   /* Border picks up the logo's own traffic light: green into yellow into red (v2.0). */
   background:
-    linear-gradient(var(--background-primary), var(--background-primary)) padding-box,
+    linear-gradient(var(--interactive-normal, var(--background-primary)), var(--interactive-normal, var(--background-primary))) padding-box,
     linear-gradient(120deg, #0CA30C 0%, #FAB219 55%, #D03B3B 100%) border-box;
   border: 1px solid transparent;
+}
+/* Monogram 17 px high instead of 14.7 inside the taller badge (variant E), so the box does not
+   look empty. Only here; the SVG attributes stay as they are for the other uses of LOGO_SVG. */
+.au-logo svg {
+  width: 27.7px;
+  height: 17px;
 }
 /* Wordmark: secondary to the monogram, hence 10px rather than the old 12.5px. Plain text
    instead of the old gradient fill — the mark beside it carries the colour now, and
@@ -938,6 +951,15 @@
   font-size: 9.5px;
   color: var(--text-muted);
 }
+/* 2.7: compaction box on Analytics, same type sizes as the model legend above it. */
+.au-compact-section { padding-bottom: 6px; }
+.au-compact-line {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin: 4px 0 2px;
+  cursor: help;
+}
+.au-compact-section .au-section-sub { line-height: 1.4; margin-bottom: 0; }
 .au-model-dot {
   width: 7px;
   height: 7px;
@@ -1161,3 +1183,91 @@
 .au-cal-done-desc {
   opacity: 0.75;
 }
+
+/* ── Mini view (2.7, Björn 08.12.2026) ──────────────────────────────────────────────
+   The three rings of "Right Now", for a sidebar shared with many other plugins. Same ring
+   colours and figures as the full view (_pulseItems). Björn, 14.12.2026: header, logo, live
+   line, rail and footer exactly as in the full view (no own sizes here), so nothing jumps when
+   switching. Later the same day: the ring tiles too (44 px ring, same text sizes and padding),
+   only shorter, because the mini shows one line under the figure instead of all. */
+/* The shell only takes the height of its content, so the rail line does not run down an
+   otherwise empty pane. */
+.au-mini-shell {
+  flex: 0 1 auto;
+}
+/* Wraps onto a second line in a narrow sidebar instead of cutting off the reset time
+   ("resets in 2h ..." lost exactly the figure that matters). Never more than two lines. */
+.au-mini-row .au-pulse-pct {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.au-view-btn {
+  padding: 0px 5px 1px;
+  font-size: 12px;
+}
+
+/* Reports page (2.7, Björn 17./18.12.2026): Dashboard, Report and CSV left the header for a page
+   of their own. One card per output, same surface as the tiles on Analytics. Buttons keep the
+   header buttons' look and accent (one accent for actions, data colours belong to data). */
+.au-reports { display: flex; flex-direction: column; gap: 8px; padding-top: 2px; }
+.au-rep-intro { font-size: 9.5px; color: var(--text-muted); line-height: 1.45; }
+.au-rep-card {
+  background: var(--background-secondary);
+  border-radius: 5px;
+  padding: 8px 9px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.au-rep-title {
+  text-transform: uppercase;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.au-rep-desc, .au-rep-hint { font-size: 9.5px; color: var(--text-faint); line-height: 1.45; }
+.au-rep-btns { display: flex; flex-wrap: wrap; gap: 5px; margin: 2px 0; }
+.au-rep-btn {
+  background: none;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  box-shadow: none;
+  cursor: pointer;
+  height: auto;
+  padding: 2px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-muted);
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.au-rep-btn.mod-cta { color: var(--au-good); border-color: var(--au-good); background: var(--au-good-bg); }
+.au-rep-btn:hover { color: var(--au-good); border-color: var(--au-good); background: var(--au-good-bg); }
+.au-rep-field { display: flex; flex-direction: column; gap: 3px; margin-top: 2px; }
+.au-rep-label { font-size: 9px; color: var(--text-muted); }
+.au-rep-line { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.au-reports input.au-rep-input { flex: 1 1 auto; min-width: 0; font-size: 10.5px; height: 24px; padding: 0 6px; }
+.au-reports select.au-rep-select { max-width: 100%; font-size: 10.5px; height: 24px; }
+.au-rep-icon {
+  flex: 0 0 auto;
+  background: none;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  box-shadow: none;
+  height: 24px;
+  width: 26px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.au-rep-icon:hover { color: var(--au-good); border-color: var(--au-good); }
+.au-rep-icon svg { width: 13px; height: 13px; }
+.au-rep-last { font-size: 9px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.au-settings-moved { word-break: normal; line-height: 1.45; }

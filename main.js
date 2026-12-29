@@ -4,8 +4,10 @@ var obsidian = require('obsidian');
 // Node.js `fs` is required here because Claude Code's session data lives outside
 // the Obsidian vault, at ~/.claude/projects/ (JSONL files).
 // The Obsidian vault API only provides access to files inside the vault, so it
-// cannot be used to read these session files. This is the only reason fs is used;
-// all vault reads and writes go through the Obsidian API as expected.
+// cannot be used to read these session files. fs is used only for files in ~/.claude
+// (and Claude Desktop's agent-mode logs): reading the logs and the rate-limit feed, writing
+// Claude Code's cleanupPeriodDays setting on request and the plugin's own device ID file
+// (see DEVICE_ID_PATH). All vault reads and writes go through the Obsidian API as expected.
 const fs   = require('fs');
 const path = require('path');
 const os   = require('os');
@@ -23,6 +25,11 @@ const DEFAULT_RETENTION_DAYS = 30; // Anthropic's own default when cleanupPeriod
 // When the file exists, the limits are anchored on these readings; without it the plugin falls
 // back to its own estimates from observed limit hits, exactly as before.
 const RATELIMIT_FEED_PATH    = path.join(os.homedir(), '.claude', 'ratelimit-log.jsonl');
+// Device ID (2.7). Random, never the computer's name (promise in GitHub issue #4). It lives next to
+// Claude Code's logs and not in the plugin settings: those sit inside the vault, and a vault synced
+// between two computers would hand both the same ID. Logs and ID stay or go together, so a device
+// never counts the same day twice under two IDs.
+const DEVICE_ID_PATH         = path.join(os.homedir(), '.claude', 'token-usage-device.json');
 
 // Claude Desktop "Agent Mode" (v1.8) — the desktop app runs Claude Code embedded and writes the
 // exact same JSONL session format, but into its own isolated HOME instead of ~/.claude. Without
@@ -104,11 +111,21 @@ const DEFAULT_SETTINGS = {
   dashboardPath:  'Token Usage Dashboard.html',
   archivePath:    'Token Usage Archive',
   csvPath:        'Token Usage Exports',
+  // 2.7: CSV format. 'intl' (comma, decimal point, the format up to 2.6.1) or 'excel-eu' (semicolon,
+  // decimal comma), for Excel set to German, French, Italian or Spanish (Björn, 18.12.2026: the
+  // international version comes first, with a setting to change it).
+  csvFormat:      'intl',
   archiveEnabled: true,
   reportPeriodDays: 30,
   language:       'en',
   // 2.6.1: how numeric dates are shown, 'dmy' (day first, the format before 2.6.1), 'iso' or 'mdy'.
   dateFormat:     'dmy',
+  // 2.7: 'full' (default, unchanged for everyone who sets nothing) or 'mini' (three rings only).
+  // Deliberately not the old name sidebarMode, which may still sit in data.json from 1.x.
+  sidebarView:    'full',
+  // 2.7: vault-relative folders whose subfolders and notes form the project tree. Empty = no
+  // project tree; the plugin then only suggests a folder (Björn, 14.12.2026), it assigns nothing.
+  projectFolders: [],
   // sidebarMode removed in v2.0 — Classic is gone, NextGen is the only sidebar. The stale
   // 'classic'/'nextgen' value in existing users' data.json is simply ignored from here on;
   // no migration needed because nothing reads the field any more.
@@ -169,27 +186,27 @@ const LOGO_SVG = `<svg width="24" height="14.7" viewBox="0.4 2.6 23.3 14.3" fill
 const HELP_SECTIONS = [
   {
     title: 'Tokens',
-    body:  'The unit Claude bills for. Every word, punctuation mark, and space in a message is split into tokens — roughly 4 characters or ¾ of a word each. Both your input AND Claude\'s response are counted separately.',
+    body:  'The unit Claude bills for. Every word, punctuation mark, and space in a message is split into tokens: roughly 4 characters or ¾ of a word each. Both your input AND Claude\'s response are counted separately.',
   },
   {
     title: 'Input & Output',
     body:  'Input = everything you send (message + conversation history + system prompt). Output = everything Claude writes back. Output tokens typically cost 3–5× more than input tokens.',
   },
   {
-    title: 'C.Write — Cache Write',
-    body:  'When Claude processes a long context for the first time, it stores ("writes") it into a prompt cache. There are two kinds, priced differently: a 5-minute cache write costs 1.25× the input price, a 1-hour cache write costs 2×. In our own logs about 90% of the cache writes from Claude Code on a subscription were the 1-hour kind, while subagents wrote 5-minute caches. Hover over the C.Write row to see the split for that period. Cache writes also count toward the 5-hour limit (see "What counts toward a limit").',
+    title: 'C.Write: Cache Write',
+    body:  'When Claude processes a long context for the first time, it stores ("writes") it into a prompt cache. There are two kinds, priced differently: a 5-minute cache write costs 1.25× the input price, a 1-hour cache write costs 2×. In my own logs about 90% of the cache writes from Claude Code on a subscription were the 1-hour kind, while subagents wrote 5-minute caches. Hover over the C.Write row to see the split for that period. Cache writes also count toward the 5-hour limit (see "What counts toward a limit").',
   },
   {
-    title: 'C.Read — Cache Read',
-    body:  'Any follow-up request that reuses the same cached context is served at a fraction of the input price: 0.1× on most models, 0.05× on Opus 5.5 and Sonnet 5.5, 0.025× on Fable 5.1 (Anthropic pricing page, October 2026). A high C.Read value means you are working efficiently with the same material.',
+    title: 'C.Read: Cache Read',
+    body:  'Any follow-up request that reuses the same cached context is served at a fraction of the input price: 0.1× on most models, 0.05× on Opus and Sonnet 5.5 and 5.6, 0.025× on Fable 5.1 and 5.2 (Anthropic pricing page, December 2026). A high C.Read value means you are working efficiently with the same material.',
   },
   {
-    title: 'C.Write vs C.Read — what the ratio tells you',
-    body:  'Reuse Factor = C.Read ÷ C.Write. High ratio → deep focus, same context across many requests. Low ratio → exploratory mode, constant context switches.\n\n≥ 8×  Deep focus — excellent cache return.\n3–8×  Balanced — focused work with some variety.\n1–3×  Exploratory — frequent new context.\n< 1×  Minimal reuse — mostly independent short sessions.',
+    title: 'C.Write vs C.Read: what the ratio tells you',
+    body:  'Reuse Factor = C.Read ÷ C.Write. High ratio → deep focus, same context across many requests. Low ratio → exploratory mode, constant context switches.\n\n≥ 8×  Deep focus: excellent cache return.\n3–8×  Balanced: focused work with some variety.\n1–3×  Exploratory: frequent new context.\n< 1×  Minimal reuse: mostly independent short sessions.',
   },
   {
     title: '5h Window',
-    body:  'Anchored 5-hour window matching Claude\'s rate-limit period. It opens with your first message and runs exactly five hours. A new window only begins once that span has fully elapsed — windows are chained in fixed five-hour blocks; a pause in the middle of one does not start a fresh window, and working without a break does not keep one open past its five hours. It is not a rolling "last five hours". This is independent of the weekly reset: the weekly cap resets on its own schedule and does not force a new 5-hour window to start at the same time.\n"Claude 5h resets in: ~Xh Ym" counts down to the end of the open window.\n~ = approximation: session files are written after each response completes, not at session start. May lag 10–25 min. For the precise time, check Claude Code or claude.ai.',
+    body:  'Anchored 5-hour window matching Claude\'s rate-limit period. It opens with your first message and runs exactly five hours. A new window only begins once that span has fully elapsed: windows are chained in fixed five-hour blocks; a pause in the middle of one does not start a fresh window, and working without a break does not keep one open past its five hours. It is not a rolling "last five hours". This is independent of the weekly reset: the weekly cap resets on its own schedule and does not force a new 5-hour window to start at the same time.\n"Claude 5h resets in: ~Xh Ym" counts down to the end of the open window.\n~ = approximation: session files are written after each response completes, not at session start. May lag 10–25 min. For the precise time, check Claude Code or claude.ai.',
   },
   {
     title: 'What counts toward a limit',
@@ -208,7 +225,7 @@ const HELP_SECTIONS = [
   },
   {
     title: 'Exporting your data',
-    body:  'Three CSV files: the project overview, the day-by-vault matrix, and the key figures. Two ways to get them, and they land in different places.\n\nCSV button in the sidebar header — the plugin writes the files into your vault, into the folder set under Settings → CSV export folder. The menu names that folder before you click. The same exports are in the command palette under "Export".\n\nCSV Export menu in the dashboard — the dashboard is a browser page, so it hands the file to your browser and the browser decides where it goes, usually your Downloads folder. A web page cannot choose a target folder; that is a browser rule, not a missing feature.\n\nBoth routes produce raw numbers and ISO dates, ready to calculate with. Everything is generated locally — no upload, no network, same as the rest of the plugin.',
+    body:  'Four CSV files: the vaults overview, the day-by-vault matrix, the key figures and the project tree. Two ways to get them, and they land in different places.\n\nReports page in the sidebar: the plugin writes the files into your vault, into the CSV folder set on that page. The same exports are in the command palette under "Export".\n\nCSV Export menu in the dashboard: the dashboard is a browser page, so it hands the file to your browser, and the browser decides where it goes, usually your Downloads folder. A web page cannot choose a target folder; that is a browser rule, not a missing feature.\n\nThe format on the Reports page applies to both. International (comma, decimal point) works everywhere. Excel, European (semicolon, decimal comma) is for Excel with German, French, Italian or Spanish settings, which otherwise puts everything into one column. Dates stay ISO in both. The project tree needs a project folder (see "Project tree"). Everything is generated locally, nothing is uploaded.',
   },
   {
     title: 'Weekly reset',
@@ -216,23 +233,23 @@ const HELP_SECTIONS = [
   },
   {
     title: 'The three time views',
-    body:  'Three independent cuts through the same data — they do not nest automatically.\n\nLast 5 Hour Session — the anchored window described above. Counts toward your usage limit.\n\nThis Session — all entries with the current session ID, regardless of calendar date. A Claude Code session can span multiple days. If you started a session yesterday and are still in it today, This Session will show more tokens than Today. That is expected — the session accumulates across calendar boundaries.\n\nToday — calendar day since midnight, regardless of which session the tokens came from.\n\nThe sub-label under each title shows its exact scope at a glance. Full explanation at langeatn.de/media/token-usage/',
+    body:  'Three independent cuts through the same data: they do not nest automatically.\n\nLast 5 Hour Session: the anchored window described above. Counts toward your usage limit.\n\nThis Session: all entries with the current session ID, regardless of calendar date. A Claude Code session can span multiple days. If you started a session yesterday and are still in it today, This Session will show more tokens than Today. That is expected: the session accumulates across calendar boundaries.\n\nToday: calendar day since midnight, regardless of which session the tokens came from.\n\nThe sub-label under each title shows its exact scope at a glance. Full explanation at langeatn.de/media/token-usage/',
   },
   {
     title: 'Your limit hits and the span',
-    body:  'Anthropic does not publish the limits in tokens. Up to 2.1, Token Usage estimated them from your own limit hits. We put that estimate next to the official percentages for eleven days in October 2026: for the 5-hour window it was off by 36 points on average, and when a window was officially full the ring stood anywhere between 61 and 217 percent. That is why there is no estimated limit any more.\n\nWhat stays is the span: the lowest and the highest token count (input + output, from the window start up to the hit) at which your 5-hour window has filled up so far. It shows how wide the range really is. With the feed the window start comes from Anthropic. Without it, it is rebuilt from your logs and can be a few minutes off if claude.ai or another device opened the window.',
+    body:  'Anthropic does not publish the limits in tokens. Up to 2.1, Token Usage estimated them from your own limit hits. I put that estimate next to the official percentages for eleven days in October 2026: for the 5-hour window it was off by 36 points on average, and when a window was officially full the ring stood anywhere between 61 and 217 percent. That is why there is no estimated limit any more.\n\nWhat stays is the span: the lowest and the highest token count (input + output, from the window start up to the hit) at which your 5-hour window has filled up so far. It shows how wide the range really is. With the feed the window start comes from Anthropic. Without it, it is rebuilt from your logs and can be a few minutes off if claude.ai or another device opened the window.',
   },
   {
     title: 'The sidebar',
-    body:  'An icon rail on the left switches between four pages.\n\nToday — three rings (5h window, today, this week), the activity heatmap for the current billing week, your last action, and the token breakdown. The rings for the 5-hour window and the week carry a percentage only when it comes from Anthropic, with the time of the reading. Without one they stay grey and show counted tokens and the time to the reset. The Today ring shows a multiple of your usual day. Everything here is from today or the current week; anything covering a longer span lives elsewhere by design.\n\nCalendar — the last two months as month grids.\n\nAnalytics — the 7-day and N-day summaries as colored KPI tiles with trend sparklines, plus the model distribution.\n\nSettings — the same settings as the Obsidian settings tab, without leaving the sidebar.\n\nIn the header: Dashboard and Report generate files, CSV exports into your vault, and the arrow forces an immediate refresh.\n\nEach of Today\'s four token rows carries a compact verdict marker — a green dot when close to your own recent average, an amber arrow when running noticeably higher. The comparison window follows your Claude data retention setting, not a fixed number of days.',
+    body:  'An icon rail on the left switches between five pages.\n\nOverview: three rings (5h window, today, this week), the activity heatmap for the current billing week, your last action, and the token breakdown. The rings for the 5-hour window and the week carry a percentage only when it comes from Anthropic, with the time of the reading. Without one they stay grey and show counted tokens and the time to the reset. The Today ring shows a multiple of your usual day. Everything here is from today or the current week; anything covering a longer span lives elsewhere by design.\n\nCalendar: the last two months as month grids.\n\nAnalytics: the 7-day and N-day summaries as colored KPI tiles with trend sparklines, the model distribution and, when there was one, a box for compaction. 7 days are today and the six days before; N is the report period.\n\nReports: dashboard, Markdown report, vaults report and CSV, each with its location in your vault and when it was last created. The report period and the CSV format are set here as well.\n\nSettings: the same settings as the Obsidian settings tab, without leaving the sidebar.\n\nIn the header: the arrow forces an immediate refresh, ⊟ switches to the mini view with only the three rings (⊞ switches back, as does Settings → Sidebar view), and ? opens this help.\n\nEach of Today\'s four token rows carries a compact verdict marker: a green dot when close to your own recent average, an amber arrow when running noticeably higher. The comparison window follows your Claude data retention setting, not a fixed number of days.',
   },
   {
     title: 'Activity calendar',
-    body:  'The Calendar page in the icon rail shows the last two months side by side. Two rather than one, because at the start of a month a single grid would show only a handful of usable days and hide exactly the run-up you are looking for. The arrows move the pair further back, as far as the archive reaches; the calendar never goes into the future.\n\nEach past day carries a colored dot sized against your own recent daily average: green below average, amber around it, red for a spike (2x or more). Days with no activity have no dot. Click any day to add a private note — it is stored in the plugin settings, never in your session data.',
+    body:  'The Calendar page in the icon rail shows the last two months side by side. Two rather than one, because at the start of a month a single grid would show only a handful of usable days and hide exactly the run-up you are looking for. The arrows move the pair further back, as far as the archive reaches; the calendar never goes into the future.\n\nEach past day carries a colored dot sized against your own recent daily average: green below average, amber around it, red for a spike (2x or more). Days with no activity have no dot. Click any day to add a private note: it is stored in the plugin settings, never in your session data.',
   },
   {
     title: 'Models',
-    body:  'Haiku — fastest, cheapest, great for quick tasks.\nSonnet — balanced capability and cost.\nOpus — most capable in the Opus line.\nFable — Anthropic\'s most capable released model, highest cost.\n\nThe colored bar under the 7-day chart shows which model you actually used most in the last 7 days.',
+    body:  'Haiku: fastest, cheapest, great for quick tasks.\nSonnet: balanced capability and cost.\nOpus: most capable in the Opus line.\nFable: Anthropic\'s most capable released model, highest cost.\n\nThe colored bar under the 7-day chart shows which model you actually used most in the last 7 days.',
   },
   {
     title: 'Sessions',
@@ -240,23 +257,31 @@ const HELP_SECTIONS = [
   },
   {
     title: 'Vault Token Usage Controlling',
-    body:  'If you use Claude Code across more than one Obsidian vault — separate vaults per client, or a personal vault alongside a work vault — the HTML dashboard\'s Projects view breaks total token usage down by vault, and by sub-project within a vault whenever your working directory changed during a session.\n\nEach vault gets its own row: total tokens, share of overall usage, active days, and first/last active day. A day-by-vault detail table shows the same breakdown per calendar day, and a standalone Vault_Token_Usage_Projects.md export (Command Palette or Settings) is built for spreadsheets — useful for splitting costs across clients or projects when billing.',
+    body:  'If you use Claude Code across more than one Obsidian vault (separate vaults per client, or a personal vault alongside a work vault), the HTML dashboard\'s Vaults tab breaks total token usage down by vault, and by sub-folder within a vault whenever your working directory changed during a session.\n\nEach vault gets its own row: total tokens, share of overall usage, active days, and first/last active day. A day-by-vault detail table shows the same breakdown per calendar day, and a standalone Vault_Token_Usage_Projects.md export (Reports page or Command Palette) is built for spreadsheets: useful for splitting costs across clients or projects when billing.\n\nVaults show where Claude Code was started. For tokens per project inside a vault, see "Project tree".',
   },
   {
-    title: 'Sub-project detail',
-    body:  'The dashboard Projects view lists one row per vault by default. Tick "Show sub-project detail" above the table to give every vault with sub-folder activity an expander: open it to see that vault\'s per-subfolder token split inline (label, tokens, share of the vault). Sorting still applies to the vault rows; the sub-rows stay grouped under their vault. The same breakdown is also in the Vault_Token_Usage_Projects.md export.',
+    title: 'Sub-folder detail',
+    body:  'The dashboard Vaults tab lists one row per vault by default. Tick "Show sub-folder detail" above the table to give every vault with sub-folder activity an expander: open it to see that vault\'s per-subfolder token split inline (label, tokens, share of the vault). Sorting still applies to the vault rows; the sub-rows stay grouped under their vault. The same breakdown is also in the Vault_Token_Usage_Projects.md export.',
+  },
+  {
+    title: 'Project tree',
+    body:  'Set a project folder (Settings → Project folder; Token Usage suggests one from your vault) and every subfolder and note in it becomes a project, as a tree down to the deepest subfolder. Each node shows its own tokens and the total including its subfolders. Without a project folder nothing is assigned.\n\nEach step Claude takes, one request to the API, goes to the folder it worked in: files written count before files read, and of those the deepest common folder wins. A step without a path, such as answer text, belongs where the step before it did. Steps that touch several projects at once show as Cross-project, work that cannot be placed as Unassigned, for example Claude Code started in a code folder outside your vault. Notes outside the folder join a project with tu-project: Name in their frontmatter. Folders you moved are found again by their name if exactly one folder of that name exists today.\n\nEverything that moves a project counts for it, research, reading and discussing as much as writing code or text. The dashboard also says what each placement rests on. Direct: Claude changed a file of the project in that step or carried on right after such a step, or you linked the project note in your prompt. From context: Claude read in the project, answered before touching a file, or the session works mainly in this project. These steps belong to the project just as fully, only the kind of evidence differs. Open: steps in several projects at once or without a file in your project folder. The direct share follows the way you work: hands-on work with many changes gives a high share, research and planning a lower one. Both count the same, both are your project. The column % of total in the table is the share of all tokens (or time) in the selected timeframe, subfolders included. Rows inside each other overlap, so only rows on the same level add up to the row above them.\n\nThe Projects tab of the dashboard shows the tree for 7 days, 30 days, All or Custom, by tokens or by the estimated time with Claude (the gaps under 15 minutes between log entries, always marked with ≈). The status comes from the project\'s folder note or from a note in the folder with type: project. The project tree CSV has the same figures. From your vault only file paths and the frontmatter fields status, type and tu-project are read, never the text of your notes. For the tree, only token counts and paths are kept from the logs, never what you wrote.',
   },
   {
     title: 'What is measured',
-    body:  'This plugin reads what Claude Code writes to disk, so it covers every way you run Claude Code: in a terminal, inside Obsidian, in an editor like VS Code, and the agent mode built into the Claude desktop app. All of it lands in the same numbers.\n\nWhat it cannot show is ordinary chat — the conversations you have in the Claude desktop app or on claude.ai. Those never write token counts to your machine; the only usage signal available there is a rounded percentage of your current limit, not the actual token counts this plugin is built on.\n\nSo if a day feels busier than the figures suggest, that is usually the reason: your chat usage counts against the same plan limit, but leaves no local trace to measure. It is also one reason why the span of your limit hits is wide, and why only the official percentages say where you really stand.',
+    body:  'This plugin reads what Claude Code writes to disk, so it covers every way you run Claude Code: in a terminal, inside Obsidian, in an editor like VS Code, and the agent mode built into the Claude desktop app. All of it lands in the same numbers.\n\nWhat it cannot show is ordinary chat: the conversations you have in the Claude desktop app or on claude.ai. Those never write token counts to your machine; the only usage signal available there is a rounded percentage of your current limit, not the actual token counts this plugin is built on.\n\nSo if a day feels busier than the figures suggest, that is usually the reason: your chat usage counts against the same plan limit, but leaves no local trace to measure. It is also one reason why the span of your limit hits is wide, and why only the official percentages say where you really stand.',
+  },
+  {
+    title: 'Compaction',
+    body:  'When a conversation gets long, Claude Code replaces its history with a summary: automatically, with /compact, or after a longer break. Writing that summary is a request of its own. Claude reads the whole conversation once more, mostly from the prompt cache, and writes a few thousand tokens of summary. Anthropic\'s documentation names compaction as one reason usage grows.\n\nClaude Code logs them in a separate file next to the session (subagents/model-calls). I only noticed that file with Claude Code 2.1.346, and Anthropic says little about it. Since 3.0 this plugin reads that file and counts compactions in every total, like any other request: 5-hour window, today, week, archive, dashboard. Analytics shows how many there were in the last 7 days and what they cost.\n\nAnthropic has not documented that file format. If it changes, the plugin counts nothing from it rather than guessing. Older compactions count as long as Claude Code still keeps their files.',
   },
   {
     title: 'Archive & long-term data',
-    body:  'Claude Code deletes its own session files automatically — 30 days by default, or whatever you set under cleanupPeriodDays in Settings. Without a copy elsewhere, anything older than that is gone for good.\n\nThe archive solves this: every day you use Claude Code, the plugin writes a small summary file to Token Usage Archive/ in your vault — aggregated totals only, never your actual conversations. Every time you open Obsidian, it checks all the days still available and fills in any day that doesn\'t have a file yet, including gaps from being closed for a while.\n\nThe honest limit: the archive can only save what still exists at the moment you open the app. If Obsidian stays closed longer than your retention period, the days in between are gone before the plugin ever gets a chance to see them — no way around that without running continuously. Increase the retention (Settings → Claude data retention) if you open Obsidian less than daily, to give the plugin a wider safety margin.',
+    body:  'Claude Code deletes its own session files automatically: 30 days by default, or whatever you set under cleanupPeriodDays in Settings. Without a copy elsewhere, anything older than that is gone for good.\n\nThe archive solves this: every day you use Claude Code, the plugin writes a small summary file to Token Usage Archive/ in your vault: aggregated totals only, never your actual conversations. Every time you open Obsidian, it checks all the days still available and fills in any day that doesn\'t have a file yet, including gaps from being closed for a while.\n\nSince 3.0 every day file also keeps the tokens per hour, every 5-hour window, every limit hit and every official reading, so the Limits tab of the dashboard can still show them after Claude Code has deleted its logs. With a project folder set, it also keeps the tokens per folder for the Projects tab. With the feed, the official readings are copied unchanged into a Limits folder inside the archive. To tell computers apart, the project rows and these copies carry a random device ID from ~/.claude/token-usage-device.json, never the name of your computer.\n\nThe honest limit: the archive can only save what still exists at the moment you open the app. If Obsidian stays closed longer than your retention period, the days in between are gone before the plugin ever gets a chance to see them: no way around that without running continuously. Increase the retention (Settings → Claude data retention) if you open Obsidian less than daily, to give the plugin a wider safety margin.',
   },
   {
     title: 'Cost overview (approximate, USD)',
-    body:  'Input:        ~$3 / 1M tokens (Sonnet)\nOutput:       ~$15 / 1M tokens\nCache Write:  ~$3.75 / 1M tokens (+25%)\nCache Read:   ~$0.30 / 1M tokens (−90%)\n\nActual pricing depends on your plan and model. These figures illustrate why a high Reuse Factor reduces costs significantly.\n\nCost and limits are two different things, but cache is part of both: cache writes clearly count toward the limits and cache reads a little (see "What counts toward a limit"). An earlier version of this text said cache does not count at all. That was wrong and is corrected in 2.5.',
+    body:  'Input:        ~$2 / 1M tokens (Sonnet 5.6)\nOutput:       ~$10 / 1M tokens\nCache Write:  ~$2.50 / 1M tokens (5 min), ~$4 (1 hour)\nCache Read:   ~$0.10 / 1M tokens (−95%)\n\nActual pricing depends on your plan and model. These figures illustrate why a high Reuse Factor reduces costs significantly.\n\nCost and limits are two different things, but cache is part of both: cache writes clearly count toward the limits and cache reads a little (see "What counts toward a limit"). An earlier version of this text said cache does not count at all. That was wrong and is corrected in 2.5.',
   },
 ];
 
@@ -286,6 +311,8 @@ const STRINGS = {
     calendarDay:      'Calendar day · since midnight',
     sevenDays:        '7 Days',
     thirtyDays:       (n) => `${n} Days`,
+    periodDays:       (n) => `${n} days`,
+    periodMonths:     (n) => `${n} months`,
     resetsIn:         (d) => `Claude 5h resets in: ~${d}`,
     glossaryTitle:    'Glossary & Concepts',
     glossarySub:      'What every value means and how they relate',
@@ -299,6 +326,10 @@ const STRINGS = {
     heatLegendLow:    'Low',
     heatLegendEmpty:  'No activity',
     models:           'Models (last 7 days)',
+    compactTitle:     'Compaction (last 7 days)',
+    compactLine:      (n, c, cr) => `${n} ${n === 1 ? 'summary' : 'summaries'} · ${c} counted · ${cr} cache read`,
+    compactTip:       (n, c, cr, cw) => `${n} compaction requests\nCounted (input + output): ${c}\nCache read: ${cr}\nCache write: ${cw}`,
+    compactNote:      'Already included in every total. Summarizing a long conversation is a request of its own and counts toward your usage. More in the glossary (?) under "Compaction".',
     last5h:           'Current 5h Window',
     waiting:          'Waiting for next request...',
     anchoredWindow:   'Anchored window · counts toward rate limit',
@@ -308,7 +339,7 @@ const STRINGS = {
     noData:           'Token Usage: No data yet.',
     reportCreated:    'Token Usage report created.',
     reportFailed:     'Report failed: ',
-    vaultReportCreated: 'Vault Token Usage Projects report created.',
+    vaultReportCreated: 'Vaults report created.',
     vaultReportFailed:  'Vault report failed: ',
     dashOpened:       'Dashboard opened in browser.',
     dashFailed:       'Dashboard failed: ',
@@ -324,34 +355,45 @@ const STRINGS = {
     dateFmtDmy: 'Day first',
     dateFmtIso: 'ISO 8601',
     dateFmtMdy: 'Month first',
+    settingSidebarView:     'Sidebar view',
+    settingSidebarViewDesc: 'Full view shows every page. Mini view shows only the three rings of "Right Now" (5h window, today, this week), for a sidebar shared with many other plugins. The small button in the sidebar header switches too.',
+    sidebarFull: 'Full view',
+    sidebarMini: 'Mini view',
+    toMiniTip:   'Switch to mini view',
+    toFullTip:   'Switch to full view',
+    miniMenuTip: 'Dashboard, report and CSV export',
     settingRefresh:   'Auto-refresh interval (seconds)',
     settingRefreshDesc: 'Fallback polling interval. The file watcher picks up new Claude responses by itself, within 30 seconds at the latest. This is only the backup.',
     settingReport:    'Report path in vault',
-    settingReportDesc: 'Vault-relative path — the file lives inside your vault folder, right alongside your notes, and is overwritten on every click. Use the button to open its location.',
+    settingReportDesc: 'Vault-relative path: the file lives inside your vault folder, right alongside your notes, and is overwritten on every click. Use the button to open its location.',
     settingVaultReport:    'Vault report path in vault',
-    settingVaultReportDesc: 'Vault-relative path for the per-project/vault usage breakdown — a separate file from the main report, handy to hand to clients as a usage/billing reference. Use the button to open its location.',
+    settingVaultReportDesc: 'Vault-relative path for the per-vault usage breakdown: a separate file from the main report, handy to hand to clients as a usage/billing reference. Use the button to open its location.',
     settingDash:      'Dashboard path in vault',
-    settingDashDesc:  'Vault-relative path — the file lives inside your vault folder, regenerated on every click and then opened in your default browser. Use the button to open its location.',
+    settingDashDesc:  'Vault-relative path: the file lives inside your vault folder, regenerated on every click and then opened in your default browser. Use the button to open its location.',
     settingArchive:        'Archive folder in vault',
-    settingArchiveDesc:    'Vault-relative folder — lives inside your vault folder for daily usage summaries, one small Markdown file per day (aggregates only, never raw session content). Lets you keep long-term trends even after Claude Code deletes the original session files. Use the button to open its location.',
+    settingArchiveDesc:    'Vault-relative folder: lives inside your vault folder for daily usage summaries, one small Markdown file per day (aggregates only, never raw session content). Lets you keep long-term trends even after Claude Code deletes the original session files. Use the button to open its location.',
     activeDaysTitle:  'Active days',
     activeDaysSub:    'this billing week',
     csvBtnTitle:      'Export CSV files into your vault',
     csvMenuTarget:    (f) => `Writes into: ${f}`,
-    csvMenuAll:       'All three files',
-    csvMenuProjects:  'Projects overview',
+    csvMenuAll:       'All four files',
+    csvMenuProjects:  'Vaults overview',
     csvMenuDaily:     'Daily detail',
     csvMenuKpis:      'Key figures',
     settingCsv:       'CSV export folder in vault',
-    settingCsvDesc:   'Vault-relative folder for CSV exports. Run one of the "Export … CSV" commands from the command palette and the files land here. The Dashboard also offers the same exports, but those are browser downloads and go wherever your browser puts them — a web page cannot choose a folder.',
-    csvNoData:        'No data to export yet — open the Token Usage sidebar first.',
+    settingCsvDesc:   'Vault-relative folder for CSV exports. Run one of the "Export … CSV" commands from the command palette and the files land here. The Dashboard also offers the same exports, but those are browser downloads and go wherever your browser puts them: a web page cannot choose a folder.',
+    settingProjects:     'Project folder',
+    settingProjectsDesc: 'Vault-relative folder whose subfolders and notes are your projects, several separated by commas. Token Usage assigns the tokens of every step to the folder Claude worked in, as a tree down to the deepest subfolder. Only file paths and the frontmatter fields status, type and tu-project are read, never the text of your notes. Empty: no project tree.',
+    settingProjectsHint: (f) => `Suggestion from your vault: ${f}`,
+    settingProjectsUse:  'Use suggestion',
+    csvNoData:        'No data to export yet: open the Token Usage sidebar first.',
     csvFolderFailed:  (f) => `Could not create the export folder: ${f}`,
     csvWritten:       (n, f) => `${n} CSV file(s) written to ${f}`,
     settingArchiveEnabled:     'Enable daily archive',
     settingArchiveEnabledDesc: 'Writes a daily summary file automatically. Turn off if you don\'t want the plugin creating files in your vault.',
     settingReportPeriod:     'Report period',
-    settingReportPeriodDesc: 'How far back the dashboard and report look. Beyond your Claude data retention, this is filled in from the daily archive — recent days stay live, older ones come from Token Usage Archive/.',
-    verdictHigh:      (d) => `Higher than your ${d}-day average for this type — worth a glance.`,
+    settingReportPeriodDesc: 'How far back the dashboard and report look. Beyond your Claude data retention, this is filled in from the daily archive: recent days stay live, older ones come from Token Usage Archive/.',
+    verdictHigh:      (d) => `Higher than your ${d}-day average for this type, worth a glance.`,
     verdictNormal:    (d) => `Close to your ${d}-day average for this type.`,
     tileTotal:        'Total',
     tileCalls:        'Calls',
@@ -361,26 +403,50 @@ const STRINGS = {
     railAnalytics:    'Analytics',
     railCalendar:     'Calendar',
     railSettings:     'Settings',
+    railReports:      'Reports',
+    repIntro:         'Everything the plugin can write or open for you. Files in your vault are overwritten on every run.',
+    repPeriodDesc:    'How far back the dashboard and the reports look. Also sets the longer tile group on Analytics. Older days come from the daily archive.',
+    repDashTitle:     'Dashboard',
+    repDashDesc:      'Charts and tables in your browser: limits, vaults, projects, sessions. A snapshot, built new each time you open it.',
+    repDashBtn:       'Open dashboard',
+    repReportTitle:   'Markdown report',
+    repReportDesc:    'The key figures as a note in your vault, readable in Obsidian and easy to link.',
+    repReportBtn:     'Create report',
+    repVaultTitle:    'Vaults report',
+    repVaultDesc:     'Tokens per vault and sub-folder as a note of its own, handy for billing several clients.',
+    repVaultBtn:      'Create vaults report',
+    repCsvTitle:      'CSV export',
+    repCsvDesc:       'Tables for Excel or LibreOffice, written into a folder in your vault. The dashboard offers the same files as browser downloads.',
+    repFile:          'File in vault',
+    repFolder:        'Folder in vault',
+    repNever:         'Not created yet',
+    settingCsvFormat: 'Format',
+    csvFormatIntl:    'International (comma, 1.5)',
+    csvFormatEu:      'Excel, European (semicolon, 1,5)',
+    repCsvFormatDesc: 'International works everywhere. Choose European if Excel puts everything into one column, as it does with German, French, Italian or Spanish settings.',
+    csvMenuPtree:     'Project tree',
+    settingMovedNote: 'Report period and the locations of dashboard, reports and CSV are now on the Reports page (icon in the rail).',
+    repLast:          (w) => `Last created: ${w}`,
     settingReset:     'Weekly reset',
-    settingResetDesc: 'One-off setup: run /usage in Claude Code, read when your weekly limit resets, and set it here. Anthropic assigns this per account — it is not the same for everyone. Until you do, the plugin assumes Sunday 18:00 and every week-based figure may be off.',
-    settingResetAuto: (d) => `Detected automatically from your weekly-limit hit on ${d} — no setup needed. Change it below only if it looks wrong.`,
-    settingResetFeed: (d) => `Taken from the official feed (reading of ${d}), exact to the minute and correct across daylight-saving changes — no setup needed. A value you set below replaces it only until it matches the feed again.`,
+    settingResetDesc: 'One-off setup: run /usage in Claude Code, read when your weekly limit resets, and set it here. Anthropic assigns this per account: it is not the same for everyone. Until you do, the plugin assumes Sunday 18:00 and every week-based figure may be off.',
+    settingResetAuto: (d) => `Detected automatically from your weekly-limit hit on ${d}, no setup needed. Change it below only if it looks wrong.`,
+    settingResetFeed: (d) => `Taken from the official feed (reading of ${d}), exact to the minute and correct across daylight-saving changes: no setup needed. A value you set below replaces it only until it matches the feed again.`,
     settingResetDone: (d) => `Set manually on ${d}. Update it if your reset ever moves (for example after a daylight-saving change).`,
     calSun: 'Sunday', calMon: 'Monday', calTue: 'Tuesday', calWed: 'Wednesday',
     calThu: 'Thursday', calFri: 'Friday', calSat: 'Saturday',
-    settingSource:    (p) => `Source: ${p} — no API key required.`,
+    settingSource:    (p) => `Source: ${p}, no API key required.`,
     settingCleanup:     'Claude data retention (days)',
     settingCleanupDesc: 'Controls how long Claude Code keeps session files. Default: 30 days. For long-term controlling (cost trends, contract comparisons) recommended: 90–180 days. Writes directly to Claude Code\'s settings.json; a backup (.bak) is created automatically before each change.',
     settingPathsHeading: 'File locations',
     settingShowInFolder: 'Show in folder',
     settingShowInFolderFailed: 'Could not open the file manager for this path: ',
-    cleanupSaved:  (n) => `Retention updated — Claude Code will now keep session files for ${n} days.`,
+    cleanupSaved:  (n) => `Retention updated: Claude Code will now keep session files for ${n} days.`,
     cleanupFailed: 'Failed to update retention: ',
     archiveBackfilled: (n) => `Token Usage archived ${n} days of history.`,
     archiveDatesFixed: (n) => `Token Usage moved ${n} archive days to their correct date. They were filed one day too early until now.`,
     calPrev:          'Previous month',
     calNext:          'Next month',
-    calNoteTitle:     (d) => `Note — ${d}`,
+    calNoteTitle:     (d) => `Note: ${d}`,
     calNotePlaceholder: 'Add a note about this day\'s usage (optional)...',
     calNoteSave:      'Save',
     calNoteDelete:    'Delete note',
@@ -435,6 +501,8 @@ const STRINGS = {
     calendarDay:      'Kalendertag · seit Mitternacht',
     sevenDays:        '7 Tage',
     thirtyDays:       (n) => `${n} Tage`,
+    periodDays:       (n) => `${n} Tage`,
+    periodMonths:     (n) => `${n} Monate`,
     resetsIn:         (d) => `Claude 5h-Fenster wird zurückgesetzt in: ~${d}`,
     glossaryTitle:    'Glossar & Konzepte',
     glossarySub:      'Was jeder Wert bedeutet und wie sie zusammenhängen',
@@ -448,6 +516,10 @@ const STRINGS = {
     heatLegendLow:    'Niedrig',
     heatLegendEmpty:  'Keine Aktivität',
     models:           'Modelle (in den letzten 7 Tagen)',
+    compactTitle:     'Kompaktierung (in den letzten 7 Tagen)',
+    compactLine:      (n, c, cr) => `${n} ${n === 1 ? 'Zusammenfassung' : 'Zusammenfassungen'} · ${c} gezählt · ${cr} Cache Read`,
+    compactTip:       (n, c, cr, cw) => `${n} Kompaktierungsanfragen\nGezählt (Input + Output): ${c}\nCache Read: ${cr}\nCache Write: ${cw}`,
+    compactNote:      'Ist in allen Summen schon enthalten. Ein langes Gespräch zusammenzufassen ist eine eigene Anfrage und zählt zu deiner Nutzung. Mehr im Glossar (?) unter „Kompaktierung".',
     last5h:           'Aktuelles 5-Stunden-Fenster',
     waiting:          'Warte auf nächste Anfrage...',
     anchoredWindow:   'Verankertes Fenster · zählt zum Rate-Limit',
@@ -456,7 +528,7 @@ const STRINGS = {
     noData:           'Token Usage: Noch keine Daten.',
     reportCreated:    'Token-Usage-Report erstellt.',
     reportFailed:     'Report fehlgeschlagen: ',
-    vaultReportCreated: 'Vault-Token-Usage-Projects-Report erstellt.',
+    vaultReportCreated: 'Vault-Report erstellt.',
     vaultReportFailed:  'Vault-Report fehlgeschlagen: ',
     windowCleared:    'Fenster zurückgesetzt · volle 5h verfügbar',
     dashOpened:       'Dashboard im Browser geöffnet.',
@@ -473,34 +545,45 @@ const STRINGS = {
     dateFmtDmy: 'Tag zuerst',
     dateFmtIso: 'ISO 8601',
     dateFmtMdy: 'Monat zuerst',
+    settingSidebarView:     'Seitenleiste',
+    settingSidebarViewDesc: 'Die Vollansicht zeigt alle Seiten. Die Miniansicht zeigt nur die drei Ringe aus "Aktueller Stand" (5h-Fenster, heute, diese Woche), für eine Seitenleiste, die du dir mit vielen anderen Plugins teilst. Der kleine Knopf in der Kopfzeile der Seitenleiste schaltet ebenfalls um.',
+    sidebarFull: 'Vollansicht',
+    sidebarMini: 'Miniansicht',
+    toMiniTip:   'Zur Miniansicht wechseln',
+    toFullTip:   'Zur Vollansicht wechseln',
+    miniMenuTip: 'Dashboard, Report und CSV-Export',
     settingRefresh:   'Automatisches Aktualisierungsintervall (in Sekunden)',
     settingRefreshDesc: 'Fallback-Abfrageintervall. Der Datei-Watcher erkennt neue Claude-Antworten von selbst, spätestens nach 30 Sekunden. Dies ist nur die Absicherung. Normalerweise muss hier nichts geändert werden.',
     settingReport:    'Report-Pfad im Vault',
-    settingReportDesc: 'Vault-relativer Pfad — die Datei liegt in deinem Vault-Ordner, direkt neben deinen Notizen, und wird bei jeder erneuten Ausführung überschrieben. Über den Button öffnest du den Ablageort.',
+    settingReportDesc: 'Vault-relativer Pfad: die Datei liegt in deinem Vault-Ordner, direkt neben deinen Notizen, und wird bei jeder erneuten Ausführung überschrieben. Über den Button öffnest du den Ablageort.',
     settingVaultReport:    'Vault-Report-Pfad im Vault',
-    settingVaultReportDesc: 'Vault-relativer Pfad für die Aufschlüsselung nach Projekt/Vault — eine eigene Datei getrennt vom Hauptreport, praktisch als Nutzungs-/Abrechnungsreferenz für Kunden. Über den Button öffnest du den Ablageort.',
+    settingVaultReportDesc: 'Vault-relativer Pfad für die Aufschlüsselung nach Vault: eine eigene Datei getrennt vom Hauptreport, praktisch als Nutzungs-/Abrechnungsreferenz für Kunden. Über den Button öffnest du den Ablageort.',
     settingDash:      'Dashboard-Pfad im Vault',
-    settingDashDesc:  'Vault-relativer Pfad — die Datei liegt in deinem Vault-Ordner, wird bei jeder Ausführung neu generiert und im Standardbrowser geöffnet. Über den Button öffnest du den Ablageort.',
+    settingDashDesc:  'Vault-relativer Pfad: die Datei liegt in deinem Vault-Ordner, wird bei jeder Ausführung neu generiert und im Standardbrowser geöffnet. Über den Button öffnest du den Ablageort.',
     settingArchive:        'Archiv-Ordner im Vault',
-    settingArchiveDesc:    'Vault-relativer Ordner — liegt in deinem Vault-Ordner, für tägliche Nutzungs-Zusammenfassungen, eine kleine Markdown-Datei pro Tag (nur Aggregate, nie Rohinhalte der Sessions). Ermöglicht Langzeit-Trends, auch nachdem Claude Code die ursprünglichen Session-Dateien gelöscht hat. Über den Button öffnest du den Ablageort.',
+    settingArchiveDesc:    'Vault-relativer Ordner: liegt in deinem Vault-Ordner, für tägliche Nutzungs-Zusammenfassungen, eine kleine Markdown-Datei pro Tag (nur Aggregate, nie Rohinhalte der Sessions). Ermöglicht Langzeit-Trends, auch nachdem Claude Code die ursprünglichen Session-Dateien gelöscht hat. Über den Button öffnest du den Ablageort.',
     activeDaysTitle:  'Aktive Tage',
     activeDaysSub:    'in dieser Abrechnungswoche',
     csvBtnTitle:      'CSV-Dateien in deinen Vault exportieren',
     csvMenuTarget:    (f) => `Schreibt nach: ${f}`,
-    csvMenuAll:       'Alle drei Dateien',
-    csvMenuProjects:  'Projektübersicht',
+    csvMenuAll:       'Alle vier Dateien',
+    csvMenuProjects:  'Vault-Übersicht',
     csvMenuDaily:     'Tagesdetail',
     csvMenuKpis:      'Kennzahlen',
     settingCsv:       'CSV-Export-Ordner im Vault',
-    settingCsvDesc:   'Vault-relativer Ordner für CSV-Exporte. Einen der "Export … CSV"-Befehle aus der Befehlspalette ausführen, dann landen die Dateien hier. Das Dashboard bietet dieselben Exporte ebenfalls an, das sind aber Browser-Downloads und landen dort, wo dein Browser sie ablegt — eine Webseite kann keinen Ordner wählen.',
-    csvNoData:        'Noch keine Daten zum Exportieren — öffne zuerst die Token-Usage-Seitenleiste.',
+    settingCsvDesc:   'Vault-relativer Ordner für CSV-Exporte. Einen der "Export … CSV"-Befehle aus der Befehlspalette ausführen, dann landen die Dateien hier. Das Dashboard bietet dieselben Exporte ebenfalls an, das sind aber Browser-Downloads und landen dort, wo dein Browser sie ablegt: eine Webseite kann keinen Ordner wählen.',
+    settingProjects:     'Projektordner',
+    settingProjectsDesc: 'Vault-relativer Ordner, dessen Unterordner und Notizen deine Projekte sind, mehrere mit Komma getrennt. Token Usage ordnet die Tokens jedes Schritts dem Ordner zu, in dem Claude gearbeitet hat, als Baum bis zum tiefsten Unterordner. Gelesen werden nur Dateipfade und die Frontmatter-Felder status, type und tu-project, nie der Text deiner Notizen. Leer: kein Projektbaum.',
+    settingProjectsHint: (f) => `Vorschlag aus deinem Vault: ${f}`,
+    settingProjectsUse:  'Vorschlag übernehmen',
+    csvNoData:        'Noch keine Daten zum Exportieren: öffne zuerst die Token-Usage-Seitenleiste.',
     csvFolderFailed:  (f) => `Export-Ordner konnte nicht angelegt werden: ${f}`,
     csvWritten:       (n, f) => `${n} CSV-Datei(en) geschrieben nach ${f}`,
     settingArchiveEnabled:     'Tägliches Archiv aktivieren',
     settingArchiveEnabledDesc: 'Schreibt automatisch eine tägliche Zusammenfassungsdatei. Ausschalten, wenn das Plugin keine Dateien im Vault anlegen soll.',
     settingReportPeriod:     'Berichtszeitraum',
-    settingReportPeriodDesc: 'Wie weit Dashboard und Report zurückblicken. Über die eingestellte Claude-Datenaufbewahrung hinaus wird aus dem täglichen Archiv aufgefüllt — aktuelle Tage bleiben live, ältere kommen aus Token Usage Archive/.',
-    verdictHigh:      (d) => `Höher als dein ${d}-Tage-Durchschnitt für diesen Typ — einen Blick wert.`,
+    settingReportPeriodDesc: 'Wie weit Dashboard und Report zurückblicken. Über die eingestellte Claude-Datenaufbewahrung hinaus wird aus dem täglichen Archiv aufgefüllt: aktuelle Tage bleiben live, ältere kommen aus Token Usage Archive/.',
+    verdictHigh:      (d) => `Höher als dein ${d}-Tage-Durchschnitt für diesen Typ, einen Blick wert.`,
     verdictNormal:    (d) => `Nahe an deinem ${d}-Tage-Durchschnitt für diesen Typ.`,
     tileTotal:        'Gesamt',
     tileCalls:        'Aufrufe',
@@ -510,26 +593,50 @@ const STRINGS = {
     railAnalytics:    'Auswertung',
     railCalendar:     'Kalender',
     railSettings:     'Einstellungen',
+    railReports:      'Reports',
+    repIntro:         'Alles, was das Plugin für dich schreiben oder öffnen kann. Dateien im Vault werden bei jedem Lauf überschrieben.',
+    repPeriodDesc:    'Wie weit Dashboard und Reports zurückblicken. Bestimmt auch die längere Kachelgruppe auf der Seite Auswertung. Ältere Tage kommen aus dem Tagesarchiv.',
+    repDashTitle:     'Dashboard',
+    repDashDesc:      'Diagramme und Tabellen im Browser: Limits, Vaults, Projekte, Sessions. Eine Momentaufnahme, bei jedem Öffnen neu gebaut.',
+    repDashBtn:       'Dashboard öffnen',
+    repReportTitle:   'Markdown-Report',
+    repReportDesc:    'Die wichtigsten Zahlen als Notiz im Vault, lesbar in Obsidian und leicht zu verlinken.',
+    repReportBtn:     'Report erstellen',
+    repVaultTitle:    'Vault-Report',
+    repVaultDesc:     'Tokens je Vault und Unterordner als eigene Notiz, praktisch für die Abrechnung mehrerer Kunden.',
+    repVaultBtn:      'Vault-Report erstellen',
+    repCsvTitle:      'CSV-Export',
+    repCsvDesc:       'Tabellen für Excel oder LibreOffice, geschrieben in einen Ordner im Vault. Das Dashboard bietet dieselben Dateien als Browser-Download.',
+    repFile:          'Datei im Vault',
+    repFolder:        'Ordner im Vault',
+    repNever:         'Noch nicht erstellt',
+    settingCsvFormat: 'Format',
+    csvFormatIntl:    'International (Komma, 1.5)',
+    csvFormatEu:      'Excel europäisch (Semikolon, 1,5)',
+    repCsvFormatDesc: 'International funktioniert überall. Europäisch wählen, wenn Excel alles in eine Spalte packt, wie bei deutscher, französischer, italienischer oder spanischer Einstellung.',
+    csvMenuPtree:     'Projektbaum',
+    settingMovedNote: 'Berichtszeitraum und die Speicherorte von Dashboard, Reports und CSV stehen jetzt auf der Seite Reports (Symbol in der Leiste).',
+    repLast:          (w) => `Zuletzt erstellt: ${w}`,
     settingReset:     'Wöchentlicher Reset',
-    settingResetDesc: 'Einmalige Einrichtung: Führe /usage in Claude Code aus, lies ab, wann dein Wochenlimit zurückgesetzt wird, und trag es hier ein. Anthropic legt das pro Konto fest — es ist nicht für alle gleich. Bis dahin nimmt das Plugin Sonntag 18:00 an, und jede wochenbezogene Zahl kann daneben liegen.',
-    settingResetAuto: (d) => `Automatisch erkannt aus deinem Wochenlimit-Treffer vom ${d} — keine Einrichtung nötig. Nur ändern, falls es falsch aussieht.`,
-    settingResetFeed: (d) => `Aus dem offiziellen Feed übernommen (Ablesung vom ${d}), minutengenau und auch nach einer Zeitumstellung richtig — keine Einrichtung nötig. Ein Wert, den du unten setzt, gilt, bis er wieder zum Feed passt.`,
+    settingResetDesc: 'Einmalige Einrichtung: Führe /usage in Claude Code aus, lies ab, wann dein Wochenlimit zurückgesetzt wird, und trag es hier ein. Anthropic legt das pro Konto fest: es ist nicht für alle gleich. Bis dahin nimmt das Plugin Sonntag 18:00 an, und jede wochenbezogene Zahl kann daneben liegen.',
+    settingResetAuto: (d) => `Automatisch erkannt aus deinem Wochenlimit-Treffer vom ${d}, keine Einrichtung nötig. Nur ändern, falls es falsch aussieht.`,
+    settingResetFeed: (d) => `Aus dem offiziellen Feed übernommen (Ablesung vom ${d}), minutengenau und auch nach einer Zeitumstellung richtig: keine Einrichtung nötig. Ein Wert, den du unten setzt, gilt, bis er wieder zum Feed passt.`,
     settingResetDone: (d) => `Am ${d} manuell gesetzt. Anpassen, falls sich dein Reset verschiebt (etwa nach einer Zeitumstellung).`,
     calSun: 'Sonntag', calMon: 'Montag', calTue: 'Dienstag', calWed: 'Mittwoch',
     calThu: 'Donnerstag', calFri: 'Freitag', calSat: 'Samstag',
-    settingSource:    (p) => `Quelle: ${p} — kein API-Schlüssel erforderlich.`,
+    settingSource:    (p) => `Quelle: ${p}, kein API-Schlüssel erforderlich.`,
     settingCleanup:     'Claude-Datenaufbewahrung (Tage)',
     settingCleanupDesc: 'Steuert wie lange Claude Code Session-Dateien behält. Standard: 30 Tage. Für Langzeit-Controlling (Kostentrends, Vertragsvergleiche) empfohlen: 90–180 Tage. Schreibt direkt in Claude Codes settings.json; vor jeder Änderung wird automatisch ein Backup (.bak) angelegt.',
     settingPathsHeading: 'Speicherorte',
     settingShowInFolder: 'Im Explorer/Finder anzeigen',
     settingShowInFolderFailed: 'Konnte den Dateimanager für diesen Pfad nicht öffnen: ',
-    cleanupSaved:  (n) => `Aufbewahrung aktualisiert — Claude Code behält Session-Dateien jetzt ${n} Tage.`,
+    cleanupSaved:  (n) => `Aufbewahrung aktualisiert: Claude Code behält Session-Dateien jetzt ${n} Tage.`,
     cleanupFailed: 'Aktualisierung fehlgeschlagen: ',
     archiveBackfilled: (n) => `Token Usage hat ${n} Tage Historie archiviert.`,
     archiveDatesFixed: (n) => `Token Usage hat ${n} Archivtage auf ihr richtiges Datum verschoben. Bisher standen sie einen Tag zu früh.`,
     calPrev:          'Vorheriger Monat',
     calNext:          'Nächster Monat',
-    calNoteTitle:     (d) => `Notiz — ${d}`,
+    calNoteTitle:     (d) => `Notiz: ${d}`,
     calNotePlaceholder: 'Notiz zum Tagesverbrauch hinzufügen (optional)...',
     calNoteSave:      'Speichern',
     calNoteDelete:    'Notiz löschen',
@@ -569,27 +676,27 @@ const STRINGS = {
     helpSections: [
       {
         title: 'Token',
-        body:  'Die Einheit, die Claude berechnet. Jedes Wort, Satzzeichen und Leerzeichen in einer Nachricht wird in Token aufgeteilt — etwa 4 Zeichen oder ¾ eines Wortes. Sowohl deine Eingabe ALS AUCH Claudes Antwort werden dabei separat gezählt.',
+        body:  'Die Einheit, die Claude berechnet. Jedes Wort, Satzzeichen und Leerzeichen in einer Nachricht wird in Token aufgeteilt: etwa 4 Zeichen oder ¾ eines Wortes. Sowohl deine Eingabe ALS AUCH Claudes Antwort werden dabei separat gezählt.',
       },
       {
         title: 'Input & Output',
         body:  'Input = alles was du sendest (Nachricht + Gesprächsverlauf + System-Prompt). Output = alles was Claude zurückschreibt. Output-Tokens kosten typischerweise 3–5× mehr als Input-Tokens.',
       },
       {
-        title: 'C.Write — Cache Write',
-        body:  'Wenn Claude einen langen Kontext zum ersten Mal verarbeitet, speichert ("schreibt") er ihn in einen Prompt-Cache. Es gibt zwei Arten mit unterschiedlichem Preis: Ein 5-Minuten-Cache-Write kostet 1,25× des Input-Preises, ein 1-Stunden-Cache-Write 2×. In unseren eigenen Logs waren rund 90 % der Cache Writes von Claude Code im Abo die 1-Stunden-Art, Subagenten schrieben 5-Minuten-Caches. Fahr mit der Maus über die C.Write-Zeile, dann siehst du die Aufteilung für den Zeitraum. Cache Writes zählen außerdem auf das 5-Stunden-Limit (siehe "Was auf ein Limit einzahlt").',
+        title: 'C.Write: Cache Write',
+        body:  'Wenn Claude einen langen Kontext zum ersten Mal verarbeitet, speichert ("schreibt") er ihn in einen Prompt-Cache. Es gibt zwei Arten mit unterschiedlichem Preis: Ein 5-Minuten-Cache-Write kostet 1,25× des Input-Preises, ein 1-Stunden-Cache-Write 2×. In meinen eigenen Logs waren rund 90 % der Cache Writes von Claude Code im Abo die 1-Stunden-Art, Subagenten schrieben 5-Minuten-Caches. Fahr mit der Maus über die C.Write-Zeile, dann siehst du die Aufteilung für den Zeitraum. Cache Writes zählen außerdem auf das 5-Stunden-Limit (siehe "Was auf ein Limit einzahlt").',
       },
       {
-        title: 'C.Read — Cache Read',
-        body:  'Jede Folgeanfrage, die denselben gecachten Kontext wiederverwendet, kostet nur einen Bruchteil des Input-Preises: 0,1× bei den meisten Modellen, 0,05× bei Opus 5.5 und Sonnet 5.5, 0,025× bei Fable 5.1 (Preisseite von Anthropic, Oktober 2026). Ein hoher C.Read-Wert bedeutet effizientes Arbeiten mit gleichbleibendem Material.',
+        title: 'C.Read: Cache Read',
+        body:  'Jede Folgeanfrage, die denselben gecachten Kontext wiederverwendet, kostet nur einen Bruchteil des Input-Preises: 0,1× bei den meisten Modellen, 0,05× bei Opus und Sonnet 5.5 und 5.6, 0,025× bei Fable 5.1 und 5.2 (Preisseite von Anthropic, Dezember 2026). Ein hoher C.Read-Wert bedeutet effizientes Arbeiten mit gleichbleibendem Material.',
       },
       {
-        title: 'C.Write vs. C.Read — was das Verhältnis aussagt',
-        body:  'Wiederverwendungsfaktor = C.Read ÷ C.Write. Hoher Faktor → Tiefenfokus, gleicher Kontext über viele Anfragen. Niedriger Faktor → Erkundungsmodus, häufige Kontextwechsel.\n\n≥ 8×  Tiefenfokus — ausgezeichnete Cache-Rendite.\n3–8×  Ausgewogen — fokussiertes Arbeiten mit etwas Abwechslung.\n1–3×  Erkundend — häufig neuer Kontext.\n< 1×  Minimale Wiederverwendung — meist unabhängige Kurzsessions.',
+        title: 'C.Write vs. C.Read: was das Verhältnis aussagt',
+        body:  'Wiederverwendungsfaktor = C.Read ÷ C.Write. Hoher Faktor → Tiefenfokus, gleicher Kontext über viele Anfragen. Niedriger Faktor → Erkundungsmodus, häufige Kontextwechsel.\n\n≥ 8×  Tiefenfokus: ausgezeichnete Cache-Rendite.\n3–8×  Ausgewogen: fokussiertes Arbeiten mit etwas Abwechslung.\n1–3×  Erkundend: häufig neuer Kontext.\n< 1×  Minimale Wiederverwendung: meist unabhängige Kurzsessions.',
       },
       {
         title: '5-Stunden-Fenster',
-        body:  'Ein verankertes 5-Stunden-Fenster passend zu Claudes Rate-Limit-Zeitraum. Es öffnet mit deiner ersten Nachricht und läuft dann exakt fünf Stunden. Ein neues Fenster beginnt erst, wenn diese Zeitspanne vollständig abgelaufen ist — die Fenster sind in festen Fünf-Stunden-Blöcken verkettet; eine Pause mittendrin startet kein neues, und durchgängiges Arbeiten hält eines nicht über seine fünf Stunden hinaus offen. Es ist kein gleitendes "die letzten fünf Stunden". Das ist unabhängig vom Wochen-Reset: Das Wochenlimit setzt sich nach seinem eigenen Zeitplan zurück und erzwingt dabei kein neues 5-Stunden-Fenster.\n"Claude 5h-Fenster wird zurückgesetzt in: ~Xh Ym" zählt bis zum Ende des offenen Fensters herunter.\n~ = Näherungswert: Session-Dateien werden nach jeder abgeschlossenen Antwort geschrieben, nicht beim Start. Kann 10–25 Min. verzögert sein. Den genauen Zeitpunkt findest du in Claude Code oder auf claude.ai.',
+        body:  'Ein verankertes 5-Stunden-Fenster passend zu Claudes Rate-Limit-Zeitraum. Es öffnet mit deiner ersten Nachricht und läuft dann exakt fünf Stunden. Ein neues Fenster beginnt erst, wenn diese Zeitspanne vollständig abgelaufen ist: die Fenster sind in festen Fünf-Stunden-Blöcken verkettet; eine Pause mittendrin startet kein neues, und durchgängiges Arbeiten hält eines nicht über seine fünf Stunden hinaus offen. Es ist kein gleitendes "die letzten fünf Stunden". Das ist unabhängig vom Wochen-Reset: Das Wochenlimit setzt sich nach seinem eigenen Zeitplan zurück und erzwingt dabei kein neues 5-Stunden-Fenster.\n"Claude 5h-Fenster wird zurückgesetzt in: ~Xh Ym" zählt bis zum Ende des offenen Fensters herunter.\n~ = Näherungswert: Session-Dateien werden nach jeder abgeschlossenen Antwort geschrieben, nicht beim Start. Kann 10–25 Min. verzögert sein. Den genauen Zeitpunkt findest du in Claude Code oder auf claude.ai.',
       },
       {
         title: 'Was auf ein Limit einzahlt',
@@ -601,11 +708,11 @@ const STRINGS = {
       },
       {
         title: 'Aktivitäts-Heatmap',
-        body:  'Das Raster auf der Today-Seite zeigt deine laufende Abrechnungswoche. Eine Zeile je Kalendertag, eine Zelle je zwei Stunden, zwölf Zellen pro Tag.\n\nEs hat acht Zeilen, nicht sieben: Eine Woche von zum Beispiel Sonntag 17:00 bis zum nächsten Sonntag 17:00 berührt acht Kalendertage, die erste und die letzte Zeile sind deshalb bewusst Teiltage. Zellen außerhalb des Fensters sind nur als leere Rahmen gezeichnet, das macht die Grenze deines Zyklus sichtbar.\n\nDie Farbe vergleicht jede Zelle mit deinem eigenen üblichen 2-Stunden-Block: dem Schnitt aller 2-Stunden-Blöcke mit Aktivität über die gespeicherten Tage (der Wert steht unter dem Raster). Niedrig ist unter der Hälfte davon, mittel bis dahin, hoch bis zum Doppelten, rot mehr als das Doppelte. Bis 2.1 wurden die Zellen an einem geschätzten 5-Stunden-Limit gemessen, das es nicht mehr gibt. Die Tonabstufung innerhalb einer Stufe zeigt, wo darin ein Wert sitzt.\n\nDrei Arten von Nichts bleiben getrennt: außerhalb des Fensters (nur Rahmen), noch nicht erreicht (blass) und wirklich keine Aktivität (gefüllt). Nur das Letzte sagt etwas darüber aus, wie deine Woche lief.\n\nNeben dem Raster zählt "Aktive Tage" die Tage dieser Abrechnungswoche mit Aktivität.',
+        body:  'Das Raster auf der Seite Heute zeigt deine laufende Abrechnungswoche. Eine Zeile je Kalendertag, eine Zelle je zwei Stunden, zwölf Zellen pro Tag.\n\nEs hat acht Zeilen, nicht sieben: Eine Woche von zum Beispiel Sonntag 17:00 bis zum nächsten Sonntag 17:00 berührt acht Kalendertage, die erste und die letzte Zeile sind deshalb bewusst Teiltage. Zellen außerhalb des Fensters sind nur als leere Rahmen gezeichnet, das macht die Grenze deines Zyklus sichtbar.\n\nDie Farbe vergleicht jede Zelle mit deinem eigenen üblichen 2-Stunden-Block: dem Schnitt aller 2-Stunden-Blöcke mit Aktivität über die gespeicherten Tage (der Wert steht unter dem Raster). Niedrig ist unter der Hälfte davon, mittel bis dahin, hoch bis zum Doppelten, rot mehr als das Doppelte. Bis 2.1 wurden die Zellen an einem geschätzten 5-Stunden-Limit gemessen, das es nicht mehr gibt. Die Tonabstufung innerhalb einer Stufe zeigt, wo darin ein Wert sitzt.\n\nDrei Arten von Nichts bleiben getrennt: außerhalb des Fensters (nur Rahmen), noch nicht erreicht (blass) und wirklich keine Aktivität (gefüllt). Nur das Letzte sagt etwas darüber aus, wie deine Woche lief.\n\nNeben dem Raster zählt "Aktive Tage" die Tage dieser Abrechnungswoche mit Aktivität.',
       },
       {
         title: 'Daten exportieren',
-        body:  'Drei CSV-Dateien: die Projektübersicht, die Tag-mal-Vault-Matrix und die Kennzahlen. Zwei Wege dorthin, und sie landen an verschiedenen Orten.\n\nCSV-Button im Kopf der Seitenleiste — das Plugin schreibt die Dateien in deinen Vault, in den Ordner aus Settings → CSV-Export-Ordner. Das Menü nennt diesen Ordner, bevor du klickst. Dieselben Exporte liegen in der Befehlspalette unter "Export".\n\nCSV-Export-Menü im Dashboard — das Dashboard ist eine Browser-Seite, übergibt die Datei also dem Browser, und der entscheidet über den Ablageort, üblicherweise dein Download-Ordner. Eine Webseite kann keinen Zielordner wählen; das ist eine Browser-Regel, keine fehlende Funktion.\n\nBeide Wege liefern rohe Zahlen und ISO-Datumsangaben, direkt weiterrechenbar. Alles entsteht lokal — kein Upload, kein Netzwerk, wie im ganzen Plugin.',
+        body:  'Vier CSV-Dateien: die Vault-Übersicht, die Tag-mal-Vault-Matrix, die Kennzahlen und der Projektbaum. Zwei Wege dorthin, und sie landen an verschiedenen Orten.\n\nSeite Reports in der Seitenleiste: Das Plugin schreibt die Dateien in deinen Vault, in den CSV-Ordner, der auf dieser Seite steht. Dieselben Exporte liegen in der Befehlspalette unter "Export".\n\nCSV-Export-Menü im Dashboard: Das Dashboard ist eine Browser-Seite, übergibt die Datei also dem Browser, und der entscheidet über den Ablageort, üblicherweise dein Download-Ordner. Eine Webseite kann keinen Zielordner wählen; das ist eine Browser-Regel, keine fehlende Funktion.\n\nDas Format auf der Seite Reports gilt für beide Wege. International (Komma, Dezimalpunkt) funktioniert überall. Excel europäisch (Semikolon, Dezimalkomma) ist für Excel mit deutscher, französischer, italienischer oder spanischer Einstellung, das sonst alles in eine Spalte schreibt. Datumsangaben bleiben in beiden ISO. Der Projektbaum braucht einen Projektordner (siehe "Projektbaum"). Alles entsteht lokal, nichts wird hochgeladen.',
       },
       {
         title: 'Wöchentlicher Reset',
@@ -613,23 +720,23 @@ const STRINGS = {
       },
       {
         title: 'Die drei unterschiedlichen Zeitansichten in der Übersicht',
-        body:  'Es gibt drei unabhängige Ausschnitte aus denselben Daten — sie sind nicht automatisch ineinander verschachtelt.\n\nDie Letzte 5-Stunden-Session — das verankerte Fenster von oben. Zählt zu deinem Nutzungslimit.\n\nDiese Session — alle Einträge mit der aktuellen Session-ID, unabhängig vom Kalenderdatum. Eine Claude Code Session kann mehrere Tage umfassen. Wenn du eine Session gestern begonnen hast und heute noch darin weiterarbeitest, zeigt "Diese Session" mehr Tokens als "Heute". Das ist so gewollt und designt — die Session akkumuliert über Kalendergrenzen hinweg.\n\nHeute — Kalendertag seit Mitternacht, unabhängig davon, aus welcher Session die Token stammen.\n\nDie Beschreibung unter jedem Titel zeigt den genauen Geltungsbereich auf einen Blick. Du findest eine vollständige Erklärung auf langeatn.de/media/token-usage/',
+        body:  'Es gibt drei unabhängige Ausschnitte aus denselben Daten: sie sind nicht automatisch ineinander verschachtelt.\n\nDie Letzte 5-Stunden-Session: das verankerte Fenster von oben. Zählt zu deinem Nutzungslimit.\n\nDiese Session: alle Einträge mit der aktuellen Session-ID, unabhängig vom Kalenderdatum. Eine Claude Code Session kann mehrere Tage umfassen. Wenn du eine Session gestern begonnen hast und heute noch darin weiterarbeitest, zeigt "Diese Session" mehr Tokens als "Heute". Das ist so gewollt und designt: die Session akkumuliert über Kalendergrenzen hinweg.\n\nHeute: Kalendertag seit Mitternacht, unabhängig davon, aus welcher Session die Token stammen.\n\nDie Beschreibung unter jedem Titel zeigt den genauen Geltungsbereich auf einen Blick. Du findest eine vollständige Erklärung auf langeatn.de/media/token-usage/',
       },
       {
         title: 'Deine Limit-Treffer und die Spanne',
-        body:  'Anthropic veröffentlicht die Limits nicht in Tokens. Bis 2.1 hat Token Usage sie aus deinen eigenen Limit-Treffern geschätzt. Wir haben diese Schätzung im Oktober 2026 elf Tage lang gegen die offiziellen Prozentwerte gelegt: Beim 5-Stunden-Fenster lag sie im Schnitt 36 Punkte daneben, und in dem Moment, in dem ein Fenster offiziell voll war, stand der Ring irgendwo zwischen 61 und 217 Prozent. Deshalb gibt es kein geschätztes Limit mehr.\n\nGeblieben ist die Spanne: die niedrigste und die höchste Tokenzahl (Input + Output, vom Fensterstart bis zum Treffer), bei der dein 5-Stunden-Fenster bisher voll war. Sie zeigt, wie breit der Bereich wirklich ist. Mit Feed kommt der Fensterstart von Anthropic. Ohne Feed wird er aus deinen Logs rekonstruiert und kann um einige Minuten abweichen, wenn claude.ai oder ein anderes Gerät das Fenster geöffnet hat.',
+        body:  'Anthropic veröffentlicht die Limits nicht in Tokens. Bis 2.1 hat Token Usage sie aus deinen eigenen Limit-Treffern geschätzt. Ich habe diese Schätzung im Oktober 2026 elf Tage lang gegen die offiziellen Prozentwerte gelegt: Beim 5-Stunden-Fenster lag sie im Schnitt 36 Punkte daneben, und in dem Moment, in dem ein Fenster offiziell voll war, stand der Ring irgendwo zwischen 61 und 217 Prozent. Deshalb gibt es kein geschätztes Limit mehr.\n\nGeblieben ist die Spanne: die niedrigste und die höchste Tokenzahl (Input + Output, vom Fensterstart bis zum Treffer), bei der dein 5-Stunden-Fenster bisher voll war. Sie zeigt, wie breit der Bereich wirklich ist. Mit Feed kommt der Fensterstart von Anthropic. Ohne Feed wird er aus deinen Logs rekonstruiert und kann um einige Minuten abweichen, wenn claude.ai oder ein anderes Gerät das Fenster geöffnet hat.',
       },
       {
         title: 'Die Seitenleiste',
-        body:  'Eine Icon-Leiste links wechselt zwischen vier Seiten.\n\nToday — drei Ringe (5h-Fenster, Heute, diese Woche), die Aktivitäts-Heatmap der laufenden Abrechnungswoche, deine letzte Aktion und die Token-Aufschlüsselung. Die Ringe für das 5-Stunden-Fenster und die Woche tragen einen Prozentwert nur, wenn er von Anthropic kommt, mit der Uhrzeit der Ablesung. Ohne bleiben sie grau und zeigen gezählte Tokens und die Zeit bis zum Reset. Der Heute-Ring zeigt ein Vielfaches deines üblichen Tages. Alles hier stammt von heute oder aus der laufenden Woche; alles mit längerem Zeitraum liegt bewusst woanders.\n\nKalender — die letzten zwei Monate als Monatsraster.\n\nAnalytics — die 7-Tage- und N-Tage-Zusammenfassungen als farbige KPI-Kacheln mit Trend-Sparklines, dazu die Modellverteilung.\n\nSettings — dieselben Einstellungen wie im Obsidian-Einstellungstab, ohne die Seitenleiste zu verlassen.\n\nIm Kopfbereich: Dashboard und Report erzeugen Dateien, CSV exportiert in deinen Vault, der Pfeil aktualisiert sofort.\n\nJede der vier Token-Zeilen im Heute-Bereich trägt eine kompakte Verdict-Markierung — ein grüner Punkt, wenn der Wert nahe an deinem eigenen aktuellen Durchschnitt liegt, ein gelber Pfeil, wenn er deutlich darüber liegt. Das Vergleichsfenster richtet sich nach deiner eingestellten Claude-Datenaufbewahrung, nicht nach einer festen Anzahl Tage.',
+        body:  'Eine Icon-Leiste links wechselt zwischen fünf Seiten.\n\nÜbersicht: drei Ringe (5h-Fenster, Heute, diese Woche), die Aktivitäts-Heatmap der laufenden Abrechnungswoche, deine letzte Aktion und die Token-Aufschlüsselung. Die Ringe für das 5-Stunden-Fenster und die Woche tragen einen Prozentwert nur, wenn er von Anthropic kommt, mit der Uhrzeit der Ablesung. Ohne bleiben sie grau und zeigen gezählte Tokens und die Zeit bis zum Reset. Der Heute-Ring zeigt ein Vielfaches deines üblichen Tages. Alles hier stammt von heute oder aus der laufenden Woche; alles mit längerem Zeitraum liegt bewusst woanders.\n\nKalender: die letzten zwei Monate als Monatsraster.\n\nAuswertung: die 7-Tage- und N-Tage-Zusammenfassungen als farbige KPI-Kacheln mit Trend-Sparklines, die Modellverteilung und, wenn es eine gab, ein Kasten zur Kompaktierung. 7 Tage sind heute und die sechs Tage davor, N ist der Berichtszeitraum.\n\nReports: Dashboard, Markdown-Report, Vault-Report und CSV, jeweils mit dem Ort in deinem Vault und dem Zeitpunkt der letzten Erstellung. Berichtszeitraum und CSV-Format stellst du ebenfalls hier ein.\n\nEinstellungen: dieselben Einstellungen wie im Obsidian-Einstellungstab, ohne die Seitenleiste zu verlassen.\n\nIm Kopfbereich: Der Pfeil aktualisiert sofort, ⊟ schaltet in die Miniansicht mit nur den drei Ringen (⊞ schaltet zurück, ebenso Einstellungen → Seitenleiste), und ? öffnet diese Hilfe.\n\nJede der vier Token-Zeilen im Heute-Bereich trägt eine kompakte Verdict-Markierung: ein grüner Punkt, wenn der Wert nahe an deinem eigenen aktuellen Durchschnitt liegt, ein gelber Pfeil, wenn er deutlich darüber liegt. Das Vergleichsfenster richtet sich nach deiner eingestellten Claude-Datenaufbewahrung, nicht nach einer festen Anzahl Tage.',
       },
       {
         title: 'Aktivitätskalender',
-        body:  'Die Kalender-Seite in der Icon-Leiste zeigt die letzten zwei Monate untereinander. Zwei statt einem, weil ein einzelnes Raster am Monatsanfang nur eine Handvoll brauchbarer Tage zeigt und genau den Anlauf verbirgt, den man dort sucht. Die Pfeile verschieben das Paar weiter zurück, so weit das Archiv reicht; in die Zukunft geht der Kalender nie.\n\nJeder vergangene Tag trägt einen farbigen Punkt, gewichtet gegen deinen eigenen jüngsten Tagesdurchschnitt: grün darunter, gelb um den Schnitt herum, rot bei einem Ausschlag (2x oder mehr). Tage ohne Aktivität haben keinen Punkt. Ein Klick auf einen Tag legt eine private Notiz an — sie liegt in den Plugin-Einstellungen, nie in deinen Session-Daten.',
+        body:  'Die Kalender-Seite in der Icon-Leiste zeigt die letzten zwei Monate untereinander. Zwei statt einem, weil ein einzelnes Raster am Monatsanfang nur eine Handvoll brauchbarer Tage zeigt und genau den Anlauf verbirgt, den man dort sucht. Die Pfeile verschieben das Paar weiter zurück, so weit das Archiv reicht; in die Zukunft geht der Kalender nie.\n\nJeder vergangene Tag trägt einen farbigen Punkt, gewichtet gegen deinen eigenen jüngsten Tagesdurchschnitt: grün darunter, gelb um den Schnitt herum, rot bei einem Ausschlag (2x oder mehr). Tage ohne Aktivität haben keinen Punkt. Ein Klick auf einen Tag legt eine private Notiz an: sie liegt in den Plugin-Einstellungen, nie in deinen Session-Daten.',
       },
       {
         title: 'Modelle',
-        body:  'Haiku — schnellstes, günstigstes Modell, ideal für schnelle Aufgaben.\nSonnet — ausgewogenes Verhältnis aus Leistung und Kosten.\nOpus — leistungsstarkes Modell in der Opus-Linie.\nFable — Anthropics leistungsfähigstes veröffentlichtes Modell, höchste Kosten.\n\nDer farbige Balken unter dem 7-Tage-Diagramm zeigt, welches Modell du in den letzten 7 Tagen am häufigsten genutzt hast.',
+        body:  'Haiku: schnellstes, günstigstes Modell, ideal für schnelle Aufgaben.\nSonnet: ausgewogenes Verhältnis aus Leistung und Kosten.\nOpus: leistungsstarkes Modell in der Opus-Linie.\nFable: Anthropics leistungsfähigstes veröffentlichtes Modell, höchste Kosten.\n\nDer farbige Balken unter dem 7-Tage-Diagramm zeigt, welches Modell du in den letzten 7 Tagen am häufigsten genutzt hast.',
       },
       {
         title: 'Sessions',
@@ -637,23 +744,31 @@ const STRINGS = {
       },
       {
         title: 'Vault Token Usage Controlling',
-        body:  'Wenn du Claude Code über mehr als ein Obsidian-Vault hinweg nutzt — getrennte Vaults pro Kunde, oder ein privates Vault neben einem Arbeits-Vault —, schlüsselt die Projects-Ansicht im HTML-Dashboard den gesamten Token-Verbrauch nach Vault auf, und innerhalb eines Vaults zusätzlich nach Unterprojekt, wann immer sich dein Arbeitsverzeichnis innerhalb einer Session geändert hat.\n\nJedes Vault bekommt eine eigene Zeile: Gesamt-Tokens, Anteil am Gesamtverbrauch, aktive Tage sowie erster und letzter aktiver Tag. Eine Tag-für-Vault-Detailtabelle zeigt dieselbe Aufschlüsselung pro Kalendertag, und ein eigenständiger Vault_Token_Usage_Projects.md-Export (Command Palette oder Settings) ist für Tabellenkalkulationen gedacht — nützlich, um Kosten bei der Abrechnung auf Kunden oder Projekte aufzuteilen.',
+        body:  'Wenn du Claude Code über mehr als ein Obsidian-Vault hinweg nutzt (getrennte Vaults pro Kunde, oder ein privates Vault neben einem Arbeits-Vault), schlüsselt der Reiter Vaults im HTML-Dashboard den gesamten Token-Verbrauch nach Vault auf, und innerhalb eines Vaults zusätzlich nach Unterordner, wann immer sich dein Arbeitsverzeichnis innerhalb einer Session geändert hat.\n\nJedes Vault bekommt eine eigene Zeile: Gesamt-Tokens, Anteil am Gesamtverbrauch, aktive Tage sowie erster und letzter aktiver Tag. Eine Tag-für-Vault-Detailtabelle zeigt dieselbe Aufschlüsselung pro Kalendertag, und ein eigenständiger Vault_Token_Usage_Projects.md-Export (Seite Reports oder Befehlspalette) ist für Tabellenkalkulationen gedacht: nützlich, um Kosten bei der Abrechnung auf Kunden oder Projekte aufzuteilen.\n\nVaults zeigen, wo Claude Code gestartet wurde. Für Tokens je Projekt innerhalb eines Vaults siehe "Projektbaum".',
       },
       {
-        title: 'Unterprojekt-Detail',
-        body:  'Die Projects-Ansicht im Dashboard zeigt standardmäßig eine Zeile pro Vault. Setze oben über der Tabelle den Haken bei "Show sub-project detail", dann bekommt jedes Vault mit Unterordner-Aktivität ein Aufklapp-Symbol: geöffnet zeigt es die Token-Aufteilung nach Unterordner direkt in der Tabelle (Bezeichnung, Tokens, Anteil am Vault). Die Sortierung wirkt weiterhin nur auf die Vault-Zeilen; die Unterzeilen bleiben unter ihrem Vault gruppiert. Dieselbe Aufschlüsselung steht auch im Vault_Token_Usage_Projects.md-Export.',
+        title: 'Unterordner-Detail',
+        body:  'Der Reiter Vaults im Dashboard zeigt standardmäßig eine Zeile pro Vault. Setze oben über der Tabelle den Haken bei "Show sub-folder detail", dann bekommt jedes Vault mit Unterordner-Aktivität ein Aufklapp-Symbol: geöffnet zeigt es die Token-Aufteilung nach Unterordner direkt in der Tabelle (Bezeichnung, Tokens, Anteil am Vault). Die Sortierung wirkt weiterhin nur auf die Vault-Zeilen; die Unterzeilen bleiben unter ihrem Vault gruppiert. Dieselbe Aufschlüsselung steht auch im Vault_Token_Usage_Projects.md-Export.',
+      },
+      {
+        title: 'Projektbaum',
+        body:  'Setze einen Projektordner (Einstellungen → Projektordner, Token Usage schlägt einen aus deinem Vault vor), und jeder Unterordner und jede Notiz darin wird ein Projekt, als Baum bis zum tiefsten Unterordner. Jeder Knoten zeigt seine eigenen Tokens und die Summe mit allen Unterordnern. Ohne Projektordner wird nichts zugeordnet.\n\nJeder Schritt von Claude, also jede Anfrage an die API, geht an den Ordner, in dem er gearbeitet hat: Geschriebene Dateien zählen vor gelesenen, und von ihnen gewinnt der tiefste gemeinsame Ordner. Ein Schritt ohne Pfad, etwa Antworttext, gehört dorthin, wo der Schritt davor hingehörte. Schritte, die mehrere Projekte zugleich anfassen, stehen unter Cross-project, Arbeit, die sich nicht zuordnen lässt, unter Unassigned, zum Beispiel wenn Claude Code in einem Code-Ordner außerhalb deines Vaults gestartet wurde. Notizen außerhalb des Ordners kommen mit tu-project: Name im Frontmatter zu einem Projekt. Verschobene Ordner werden über ihren Namen wiedergefunden, wenn es heute genau einen Ordner mit diesem Namen gibt.\n\nAlles, was ein Projekt voranbringt, zählt für das Projekt, Recherche, Lesen und Besprechen genauso wie Code oder Text schreiben. Das Dashboard sagt zusätzlich, worauf jede Zuordnung beruht. Direct: Claude hat in diesem Schritt eine Datei des Projekts geändert oder direkt nach so einem Schritt weitergearbeitet, oder du hast die Projektnotiz in deine Frage gelegt. From context: Claude hat im Projekt gelesen, vor dem ersten Dateizugriff geantwortet, oder die Sitzung arbeitet hauptsächlich in diesem Projekt. Diese Schritte gehören genauso voll zum Projekt, nur die Art des Belegs ist eine andere. Open: Schritte in mehreren Projekten zugleich oder ohne Datei in deinem Projektordner. Wie hoch der direkte Anteil ist, folgt deiner Arbeitsweise: Umsetzung mit vielen Änderungen ergibt einen hohen Anteil, Recherche und Planung einen niedrigeren. Beides zählt gleich, beides ist dein Projekt. Die Spalte % of total in der Tabelle ist der Anteil an allen Tokens (oder an der Zeit) im gewählten Zeitraum, Unterordner eingeschlossen. Zeilen, die ineinander stecken, überlappen sich, deshalb ergeben nur Zeilen derselben Ebene zusammen die Zeile darüber.\n\nDer Reiter Projects im Dashboard zeigt den Baum für 7 Tage, 30 Tage, alles oder Custom, nach Tokens oder nach der geschätzten Zeit mit Claude (die Abstände unter 15 Minuten zwischen Log-Einträgen, immer mit ≈ markiert). Der Status kommt aus der Ordnernotiz des Projekts oder aus einer Notiz im Ordner mit type: project. Die CSV Projektbaum hat dieselben Zahlen. Aus deinem Vault werden nur Dateipfade und die Frontmatter-Felder status, type und tu-project gelesen, nie der Text deiner Notizen. Aus den Logs bleiben für den Baum nur Tokenzahlen und Pfade, nie was du geschrieben hast.',
       },
       {
         title: 'Was gemessen wird',
-        body:  'Dieses Plugin liest, was Claude Code auf die Festplatte schreibt. Damit ist jede Art erfasst, wie du Claude Code nutzt: im Terminal, in Obsidian, in einem Editor wie VS Code sowie im Agent-Modus der Claude-Desktop-App. All das fließt in dieselben Zahlen ein.\n\nNicht zeigen kann es den normalen Chat — also die Gespräche in der Claude-Desktop-App oder auf claude.ai. Dort werden keine Token-Werte auf deinem Rechner gespeichert; verfügbar ist dort nur ein gerundeter Prozentwert deiner aktuellen Auslastung, nicht die tatsächlichen Token-Zahlen, auf denen dieses Plugin aufbaut.\n\nWenn ein Tag also voller wirkt als die Zahlen vermuten lassen, ist das meist der Grund: Dein Chat-Verbrauch zählt auf dasselbe Limit, hinterlässt lokal aber keine messbare Spur. Das ist auch ein Grund, warum die Spanne deiner Limit-Treffer so breit ist und warum nur die offiziellen Prozentwerte sagen, wo du wirklich stehst.',
+        body:  'Dieses Plugin liest, was Claude Code auf die Festplatte schreibt. Damit ist jede Art erfasst, wie du Claude Code nutzt: im Terminal, in Obsidian, in einem Editor wie VS Code sowie im Agent-Modus der Claude-Desktop-App. All das fließt in dieselben Zahlen ein.\n\nNicht zeigen kann es den normalen Chat: also die Gespräche in der Claude-Desktop-App oder auf claude.ai. Dort werden keine Token-Werte auf deinem Rechner gespeichert; verfügbar ist dort nur ein gerundeter Prozentwert deiner aktuellen Auslastung, nicht die tatsächlichen Token-Zahlen, auf denen dieses Plugin aufbaut.\n\nWenn ein Tag also voller wirkt als die Zahlen vermuten lassen, ist das meist der Grund: Dein Chat-Verbrauch zählt auf dasselbe Limit, hinterlässt lokal aber keine messbare Spur. Das ist auch ein Grund, warum die Spanne deiner Limit-Treffer so breit ist und warum nur die offiziellen Prozentwerte sagen, wo du wirklich stehst.',
+      },
+      {
+        title: 'Kompaktierung',
+        body:  'Wird ein Gespräch lang, ersetzt Claude Code den Verlauf durch eine Zusammenfassung: automatisch, mit /compact oder nach einer längeren Pause. Diese Zusammenfassung zu schreiben ist eine eigene Anfrage. Claude liest das ganze Gespräch noch einmal, größtenteils aus dem Prompt-Cache, und schreibt einige tausend Tokens Zusammenfassung. Anthropics Dokumentation nennt die Kompaktierung als einen Grund, warum die Nutzung steigt.\n\nClaude Code legt sie in einer eigenen Datei neben der Session ab (subagents/model-calls). Bemerkt habe ich diese Datei erst mit Claude Code 2.1.346, und Anthropic gibt dazu wenig preis. Seit 3.0 liest dieses Plugin die Datei und zählt Kompaktierungen in jeder Summe mit, wie jede andere Anfrage: 5-Stunden-Fenster, heute, Woche, Archiv, Dashboard. Die Auswertung zeigt, wie viele es in den letzten 7 Tagen waren und was sie gekostet haben.\n\nAnthropic hat dieses Dateiformat nicht dokumentiert. Ändert es sich, zählt das Plugin daraus nichts, statt zu raten. Ältere Kompaktierungen zählen mit, solange Claude Code ihre Dateien noch aufbewahrt.',
       },
       {
         title: 'Archiv & Langzeit-Daten',
-        body:  'Claude Code löscht seine eigenen Session-Dateien automatisch — standardmäßig nach 30 Tagen, oder nach dem was du unter cleanupPeriodDays in den Settings eingestellt hast. Ohne eine Kopie an anderer Stelle ist alles Ältere endgültig weg.\n\nDas Archiv löst das: an jedem Tag, an dem du Claude Code nutzt, schreibt das Plugin eine kleine Zusammenfassungsdatei nach Token Usage Archive/ in deinem Vault — nur aggregierte Summen, nie deine tatsächlichen Gespräche. Jedes Mal wenn du Obsidian öffnest, prüft es alle noch verfügbaren Tage und füllt jeden Tag nach, der noch keine Datei hat — auch Lücken durch eine Zeit, in der das Plugin nicht lief.\n\nDie ehrliche Grenze: das Archiv kann nur retten, was zum Zeitpunkt des Öffnens noch existiert. Bleibt Obsidian länger geschlossen als der eingestellte Aufbewahrungszeitraum, sind die dazwischenliegenden Tage bereits weg, bevor das Plugin überhaupt eine Chance hatte hinzuschauen — daran führt ohne durchgehenden Betrieb kein Weg vorbei. Erhöhe die Aufbewahrung (Settings → Claude data retention), wenn du Obsidian seltener als täglich öffnest, um dem Plugin mehr Sicherheitsspielraum zu geben.',
+        body:  'Claude Code löscht seine eigenen Session-Dateien automatisch: standardmäßig nach 30 Tagen, oder nach dem was du unter cleanupPeriodDays in den Settings eingestellt hast. Ohne eine Kopie an anderer Stelle ist alles Ältere endgültig weg.\n\nDas Archiv löst das: an jedem Tag, an dem du Claude Code nutzt, schreibt das Plugin eine kleine Zusammenfassungsdatei nach Token Usage Archive/ in deinem Vault: nur aggregierte Summen, nie deine tatsächlichen Gespräche. Jedes Mal wenn du Obsidian öffnest, prüft es alle noch verfügbaren Tage und füllt jeden Tag nach, der noch keine Datei hat: auch Lücken durch eine Zeit, in der das Plugin nicht lief.\n\nSeit 3.0 behält jede Tagesdatei auch die Tokens je Stunde, jedes 5h-Fenster, jeden Limit-Treffer und jede offizielle Ablesung, damit der Reiter Limits im Dashboard sie auch dann noch zeigt, wenn Claude Code seine Logs gelöscht hat. Mit gesetztem Projektordner behält sie außerdem die Tokens je Ordner für den Reiter Projects. Mit Feed werden die offiziellen Ablesungen unverändert in einen Ordner Limits im Archiv kopiert. Um Rechner auseinanderzuhalten, tragen die Projektzeilen und diese Kopien eine zufällige Gerätekennung aus ~/.claude/token-usage-device.json, nie den Namen deines Rechners.\n\nDie ehrliche Grenze: das Archiv kann nur retten, was zum Zeitpunkt des Öffnens noch existiert. Bleibt Obsidian länger geschlossen als der eingestellte Aufbewahrungszeitraum, sind die dazwischenliegenden Tage bereits weg, bevor das Plugin überhaupt eine Chance hatte hinzuschauen: daran führt ohne durchgehenden Betrieb kein Weg vorbei. Erhöhe die Aufbewahrung (Settings → Claude data retention), wenn du Obsidian seltener als täglich öffnest, um dem Plugin mehr Sicherheitsspielraum zu geben.',
       },
       {
         title: 'Kostenübersicht (ungefähr, USD)',
-        body:  'Input:        ~3 $ / 1M Token (Sonnet)\nOutput:       ~15 $ / 1M Token\nCache Write:  ~3,75 $ / 1M Token (+25 %)\nCache Read:   ~0,30 $ / 1M Token (−90 %)\n\nDie tatsächlichen Preise hängen von deinem Plan und Modell ab. Diese Werte verdeutlichen, warum ein hoher Wiederverwendungsfaktor die Kosten erheblich senkt.\n\nKosten und Limits sind zweierlei, aber Cache gehört zu beidem: Cache Writes zählen deutlich auf die Limits und Cache Reads ein wenig (siehe "Was auf ein Limit einzahlt"). Eine frühere Fassung dieses Textes sagte, Cache zähle gar nicht. Das war falsch und ist in 2.5 korrigiert.',
+        body:  'Input:        ~2 $ / 1M Token (Sonnet 5.6)\nOutput:       ~10 $ / 1M Token\nCache Write:  ~2,50 $ / 1M Token (5 Min.), ~4 $ (1 Std.)\nCache Read:   ~0,10 $ / 1M Token (−95 %)\n\nDie tatsächlichen Preise hängen von deinem Plan und Modell ab. Diese Werte verdeutlichen, warum ein hoher Wiederverwendungsfaktor die Kosten erheblich senkt.\n\nKosten und Limits sind zweierlei, aber Cache gehört zu beidem: Cache Writes zählen deutlich auf die Limits und Cache Reads ein wenig (siehe "Was auf ein Limit einzahlt"). Eine frühere Fassung dieses Textes sagte, Cache zähle gar nicht. Das war falsch und ist in 2.5 korrigiert.',
       },
     ],
   },
@@ -673,6 +788,8 @@ const STRINGS = {
     calendarDay:      'Jour calendaire · depuis minuit',
     sevenDays:        '7 jours',
     thirtyDays:       (n) => `${n} jours`,
+    periodDays:       (n) => `${n} jours`,
+    periodMonths:     (n) => `${n} mois`,
     resetsIn:         (d) => `Réinitialisation des 5 h de Claude dans : ~${d}`,
     glossaryTitle:    'Glossaire et concepts',
     glossarySub:      'Ce que signifie chaque valeur et comment elles sont liées',
@@ -686,6 +803,10 @@ const STRINGS = {
     heatLegendLow:    'Faible',
     heatLegendEmpty:  'Aucune activité',
     models:           'Modèles (7 derniers jours)',
+    compactTitle:     'Compaction (7 derniers jours)',
+    compactLine:      (n, c, cr) => `${n} ${n === 1 ? 'résumé' : 'résumés'} · ${c} comptés · ${cr} lus du cache`,
+    compactTip:       (n, c, cr, cw) => `${n} requêtes de compaction\nComptés (entrée + sortie) : ${c}\nLecture du cache : ${cr}\nÉcriture du cache : ${cw}`,
+    compactNote:      'Déjà inclus dans tous les totaux. Résumer une longue conversation est une requête à part entière et compte dans votre utilisation. Plus de détails dans le glossaire (?) sous « Compaction ».',
     last5h:           'Fenêtre de 5 h en cours',
     waiting:          'En attente de la prochaine requête...',
     anchoredWindow:   'Fenêtre ancrée · prise en compte dans la limite de débit',
@@ -695,7 +816,7 @@ const STRINGS = {
     noData:           'Token Usage : pas encore de données.',
     reportCreated:    'Rapport Token Usage créé.',
     reportFailed:     'Échec du rapport : ',
-    vaultReportCreated: 'Rapport Vault Token Usage Projects créé.',
+    vaultReportCreated: 'Rapport des vaults créé.',
     vaultReportFailed:  'Échec du rapport vault : ',
     dashOpened:       'Tableau de bord ouvert dans le navigateur.',
     dashFailed:       'Échec du tableau de bord : ',
@@ -711,34 +832,45 @@ const STRINGS = {
     dateFmtDmy: 'Jour d\'abord',
     dateFmtIso: 'ISO 8601',
     dateFmtMdy: 'Mois d\'abord',
+    settingSidebarView:     'Barre latérale',
+    settingSidebarViewDesc: 'La vue complète affiche toutes les pages. La vue mini n\'affiche que les trois anneaux de « Situation actuelle » (fenêtre de 5 h, aujourd\'hui, cette semaine), pour une barre latérale partagée avec beaucoup d\'autres plugins. Le petit bouton dans l\'en-tête de la barre latérale bascule aussi.',
+    sidebarFull: 'Vue complète',
+    sidebarMini: 'Vue mini',
+    toMiniTip:   'Passer à la vue mini',
+    toFullTip:   'Passer à la vue complète',
+    miniMenuTip: 'Tableau de bord, rapport et export CSV',
     settingRefresh:   'Intervalle d\'actualisation automatique (secondes)',
     settingRefreshDesc: 'Intervalle d\'interrogation de secours. La surveillance des fichiers détecte d\'elle-même les nouvelles réponses de Claude, au plus tard après 30 secondes. Ceci n\'est que la solution de secours.',
     settingReport:    'Chemin du rapport dans le vault',
-    settingReportDesc: 'Chemin relatif au vault — le fichier se trouve dans votre dossier de vault, juste à côté de vos notes, et est remplacé à chaque clic. Utilisez le bouton pour ouvrir son emplacement.',
+    settingReportDesc: 'Chemin relatif au vault : le fichier se trouve dans votre dossier de vault, juste à côté de vos notes, et est remplacé à chaque clic. Utilisez le bouton pour ouvrir son emplacement.',
     settingVaultReport:    'Chemin du rapport vault dans le vault',
-    settingVaultReportDesc: 'Chemin relatif au vault pour la répartition par projet/vault — un fichier séparé du rapport principal, pratique à remettre aux clients comme référence d\'utilisation/de facturation. Utilisez le bouton pour ouvrir son emplacement.',
+    settingVaultReportDesc: 'Chemin relatif au vault pour la répartition par vault : un fichier séparé du rapport principal, pratique à remettre aux clients comme référence d\'utilisation/de facturation. Utilisez le bouton pour ouvrir son emplacement.',
     settingDash:      'Chemin du tableau de bord dans le vault',
-    settingDashDesc:  'Chemin relatif au vault — le fichier se trouve dans votre dossier de vault, régénéré à chaque clic puis ouvert dans votre navigateur par défaut. Utilisez le bouton pour ouvrir son emplacement.',
+    settingDashDesc:  'Chemin relatif au vault : le fichier se trouve dans votre dossier de vault, régénéré à chaque clic puis ouvert dans votre navigateur par défaut. Utilisez le bouton pour ouvrir son emplacement.',
     settingArchive:        'Dossier d\'archive dans le vault',
-    settingArchiveDesc:    'Dossier relatif au vault — se trouve dans votre dossier de vault, pour les résumés quotidiens d\'utilisation, un petit fichier Markdown par jour (agrégats uniquement, jamais le contenu brut des sessions). Permet de conserver les tendances à long terme même après la suppression des fichiers de session d\'origine par Claude Code. Utilisez le bouton pour ouvrir son emplacement.',
+    settingArchiveDesc:    'Dossier relatif au vault : se trouve dans votre dossier de vault, pour les résumés quotidiens d\'utilisation, un petit fichier Markdown par jour (agrégats uniquement, jamais le contenu brut des sessions). Permet de conserver les tendances à long terme même après la suppression des fichiers de session d\'origine par Claude Code. Utilisez le bouton pour ouvrir son emplacement.',
     activeDaysTitle:  'Jours actifs',
     activeDaysSub:    'cette semaine de facturation',
     csvBtnTitle:      'Exporter les fichiers CSV dans votre vault',
     csvMenuTarget:    (f) => `Écrit dans : ${f}`,
-    csvMenuAll:       'Les trois fichiers',
-    csvMenuProjects:  'Vue des projets',
+    csvMenuAll:       'Les quatre fichiers',
+    csvMenuProjects:  'Vue des vaults',
     csvMenuDaily:     'Détail quotidien',
     csvMenuKpis:      'Indicateurs clés',
     settingCsv:       'Dossier d\'export CSV dans le vault',
     settingCsvDesc:   'Dossier relatif au vault pour les exports CSV. Lancez une des commandes « Export … CSV » depuis la palette de commandes et les fichiers arrivent ici. Le tableau de bord propose les mêmes exports, mais ce sont des téléchargements du navigateur : ils vont là où votre navigateur les place, une page web ne peut pas choisir un dossier.',
-    csvNoData:        'Aucune donnée à exporter pour le moment — ouvrez d\'abord la barre latérale Token Usage.',
+    settingProjects:     'Dossier des projets',
+    settingProjectsDesc: 'Dossier relatif au vault dont les sous-dossiers et les notes sont vos projets, plusieurs séparés par des virgules. Token Usage attribue les tokens de chaque étape au dossier dans lequel Claude a travaillé, sous forme d\'arborescence jusqu\'au sous-dossier le plus profond. Seuls les chemins des fichiers et les champs de frontmatter status, type et tu-project sont lus, jamais le texte de vos notes. Vide : pas d\'arborescence de projets.',
+    settingProjectsHint: (f) => `Suggestion tirée de votre vault : ${f}`,
+    settingProjectsUse:  'Utiliser la suggestion',
+    csvNoData:        'Aucune donnée à exporter pour le moment : ouvrez d\'abord la barre latérale Token Usage.',
     csvFolderFailed:  (f) => `Impossible de créer le dossier d'export : ${f}`,
     csvWritten:       (n, f) => `${n} fichier(s) CSV écrit(s) dans ${f}`,
     settingArchiveEnabled:     'Activer l\'archive quotidienne',
     settingArchiveEnabledDesc: 'Écrit automatiquement un fichier récapitulatif quotidien. Désactivez si vous ne souhaitez pas que le plugin crée des fichiers dans votre vault.',
     settingReportPeriod:     'Période du rapport',
-    settingReportPeriodDesc: 'Jusqu\'où le tableau de bord et le rapport remontent. Au-delà de votre conservation des données Claude, la période est complétée depuis l\'archive quotidienne — les jours récents restent en direct, les plus anciens proviennent de Token Usage Archive/.',
-    verdictHigh:      (d) => `Plus élevé que votre moyenne sur ${d} jours pour ce type — à surveiller.`,
+    settingReportPeriodDesc: 'Jusqu\'où le tableau de bord et le rapport remontent. Au-delà de votre conservation des données Claude, la période est complétée depuis l\'archive quotidienne : les jours récents restent en direct, les plus anciens proviennent de Token Usage Archive/.',
+    verdictHigh:      (d) => `Plus élevé que votre moyenne sur ${d} jours pour ce type, à surveiller.`,
     verdictNormal:    (d) => `Proche de votre moyenne sur ${d} jours pour ce type.`,
     tileTotal:        'Total',
     tileCalls:        'Appels',
@@ -748,26 +880,50 @@ const STRINGS = {
     railAnalytics:    'Analyse',
     railCalendar:     'Calendrier',
     railSettings:     'Paramètres',
+    railReports:      'Reports',
+    repIntro:         'Tout ce que le plugin peut écrire ou ouvrir pour vous. Les fichiers du vault sont écrasés à chaque exécution.',
+    repPeriodDesc:    'Jusqu\'où remontent le tableau de bord et les rapports. Règle aussi le groupe de tuiles le plus long sur la page Analyse. Les jours plus anciens viennent de l\'archive quotidienne.',
+    repDashTitle:     'Tableau de bord',
+    repDashDesc:      'Graphiques et tableaux dans votre navigateur : limites, vaults, projets, sessions. Un instantané, reconstruit à chaque ouverture.',
+    repDashBtn:       'Ouvrir le tableau de bord',
+    repReportTitle:   'Rapport Markdown',
+    repReportDesc:    'Les chiffres clés sous forme de note dans votre vault, lisible dans Obsidian et facile à lier.',
+    repReportBtn:     'Créer le rapport',
+    repVaultTitle:    'Rapport des vaults',
+    repVaultDesc:     'Les tokens par vault et sous-dossier dans une note à part, pratique pour facturer plusieurs clients.',
+    repVaultBtn:      'Créer le rapport des vaults',
+    repCsvTitle:      'Export CSV',
+    repCsvDesc:       'Des tableaux pour Excel ou LibreOffice, écrits dans un dossier de votre vault. Le tableau de bord propose les mêmes fichiers en téléchargement.',
+    repFile:          'Fichier dans le vault',
+    repFolder:        'Dossier dans le vault',
+    repNever:         'Pas encore créé',
+    settingCsvFormat: 'Format',
+    csvFormatIntl:    'International (virgule, 1.5)',
+    csvFormatEu:      'Excel européen (point-virgule, 1,5)',
+    repCsvFormatDesc: 'International fonctionne partout. Choisissez européen si Excel met tout dans une seule colonne, comme avec des réglages allemands, français, italiens ou espagnols.',
+    csvMenuPtree:     'Arborescence des projets',
+    settingMovedNote: 'La période du rapport et les emplacements du tableau de bord, des rapports et des CSV se trouvent maintenant sur la page Reports (icône dans la barre).',
+    repLast:          (w) => `Dernière création : ${w}`,
     settingReset:     'Réinitialisation hebdomadaire',
-    settingResetDesc: 'Configuration unique : lancez /usage dans Claude Code, relevez le moment où votre limite hebdomadaire est réinitialisée et indiquez-le ici. Anthropic le définit par compte — ce n\'est pas le même pour tout le monde. En attendant, le plugin suppose dimanche 18:00 et toute valeur hebdomadaire peut être fausse.',
-    settingResetAuto: (d) => `Détecté automatiquement à partir de votre dépassement hebdomadaire du ${d} — aucune configuration requise. À modifier seulement si cela semble incorrect.`,
-    settingResetFeed: (d) => `Repris du flux officiel (relevé du ${d}), exact à la minute et correct même après un changement d\'heure — aucune configuration requise. Une valeur réglée ci-dessous s\'applique jusqu\'à ce qu\'elle corresponde de nouveau au flux.`,
+    settingResetDesc: 'Configuration unique : lancez /usage dans Claude Code, relevez le moment où votre limite hebdomadaire est réinitialisée et indiquez-le ici. Anthropic le définit par compte : ce n\'est pas le même pour tout le monde. En attendant, le plugin suppose dimanche 18:00 et toute valeur hebdomadaire peut être fausse.',
+    settingResetAuto: (d) => `Détecté automatiquement à partir de votre dépassement hebdomadaire du ${d}, aucune configuration requise. À modifier seulement si cela semble incorrect.`,
+    settingResetFeed: (d) => `Repris du flux officiel (relevé du ${d}), exact à la minute et correct même après un changement d\'heure : aucune configuration requise. Une valeur réglée ci-dessous s\'applique jusqu\'à ce qu\'elle corresponde de nouveau au flux.`,
     settingResetDone: (d) => `Défini manuellement le ${d}. À mettre à jour si votre réinitialisation change (par exemple après un changement d\'heure).`,
     calSun: 'Dimanche', calMon: 'Lundi', calTue: 'Mardi', calWed: 'Mercredi',
     calThu: 'Jeudi', calFri: 'Vendredi', calSat: 'Samedi',
-    settingSource:    (p) => `Source : ${p} — aucune clé API requise.`,
+    settingSource:    (p) => `Source : ${p}, aucune clé API requise.`,
     settingCleanup:     'Conservation des données Claude (jours)',
     settingCleanupDesc: 'Détermine combien de temps Claude Code conserve les fichiers de session. Par défaut : 30 jours. Pour un suivi à long terme (tendances de coûts, comparaisons de contrats), recommandé : 90 à 180 jours. Écrit directement dans le fichier settings.json de Claude Code ; une sauvegarde (.bak) est créée automatiquement avant chaque modification.',
     settingPathsHeading: 'Emplacements des fichiers',
     settingShowInFolder: 'Afficher dans le dossier',
     settingShowInFolderFailed: 'Impossible d\'ouvrir le gestionnaire de fichiers pour ce chemin : ',
-    cleanupSaved:  (n) => `Conservation mise à jour — Claude Code conservera les fichiers de session pendant ${n} jours.`,
+    cleanupSaved:  (n) => `Conservation mise à jour : Claude Code conservera les fichiers de session pendant ${n} jours.`,
     cleanupFailed: 'Échec de la mise à jour : ',
     archiveBackfilled: (n) => `Token Usage a archivé ${n} jours d'historique.`,
     archiveDatesFixed: (n) => `Token Usage a déplacé ${n} jours d'archive à leur bonne date. Jusqu'ici, ils étaient classés un jour trop tôt.`,
     calPrev:          'Mois précédent',
     calNext:          'Mois suivant',
-    calNoteTitle:     (d) => `Note — ${d}`,
+    calNoteTitle:     (d) => `Note : ${d}`,
     calNotePlaceholder: 'Ajouter une note sur la consommation de ce jour (facultatif)...',
     calNoteSave:      'Enregistrer',
     calNoteDelete:    'Supprimer la note',
@@ -807,27 +963,27 @@ const STRINGS = {
     helpSections: [
       {
         title: 'Jetons',
-        body:  'L\'unité facturée par Claude. Chaque mot, signe de ponctuation et espace d\'un message est divisé en jetons — environ 4 caractères ou ¾ de mot chacun. Votre saisie ET la réponse de Claude sont comptées séparément.',
+        body:  'L\'unité facturée par Claude. Chaque mot, signe de ponctuation et espace d\'un message est divisé en jetons : environ 4 caractères ou ¾ de mot chacun. Votre saisie ET la réponse de Claude sont comptées séparément.',
       },
       {
         title: 'Input & Output',
         body:  'Input = tout ce que vous envoyez (message + historique de la conversation + prompt système). Output = tout ce que Claude renvoie. Les tokens Output coûtent généralement 3 à 5× plus cher que les tokens Input.',
       },
       {
-        title: 'C.Write — Cache Write',
-        body:  'Lorsque Claude traite un long contexte pour la première fois, il le stocke (« écrit ») dans un cache de prompt. Il en existe deux types, facturés différemment : une écriture de cache de 5 minutes coûte 1,25× le prix d\'Input, une écriture de cache d\'1 heure coûte 2×. Dans nos propres journaux, environ 90 % des écritures de cache de Claude Code sur un abonnement étaient du type 1 heure, tandis que les sous-agents écrivaient des caches de 5 minutes. Survolez la ligne C.Write pour voir la répartition sur la période. Les écritures de cache comptent aussi pour la limite de 5 heures (voir « Ce qui compte pour une limite »).',
+        title: 'C.Write : Cache Write',
+        body:  'Lorsque Claude traite un long contexte pour la première fois, il le stocke (« écrit ») dans un cache de prompt. Il en existe deux types, facturés différemment : une écriture de cache de 5 minutes coûte 1,25× le prix d\'Input, une écriture de cache d\'1 heure coûte 2×. Dans mes propres journaux, environ 90 % des écritures de cache de Claude Code sur un abonnement étaient du type 1 heure, tandis que les sous-agents écrivaient des caches de 5 minutes. Survolez la ligne C.Write pour voir la répartition sur la période. Les écritures de cache comptent aussi pour la limite de 5 heures (voir « Ce qui compte pour une limite »).',
       },
       {
-        title: 'C.Read — Cache Read',
-        body:  'Toute requête de suivi qui réutilise le même contexte mis en cache ne coûte qu\'une fraction du prix d\'Input : 0,1× sur la plupart des modèles, 0,05× sur Opus 5.5 et Sonnet 5.5, 0,025× sur Fable 5.1 (page de tarifs d\'Anthropic, octobre 2026). Une valeur C.Read élevée indique que vous travaillez efficacement avec le même contenu.',
+        title: 'C.Read : Cache Read',
+        body:  'Toute requête de suivi qui réutilise le même contexte mis en cache ne coûte qu\'une fraction du prix d\'Input : 0,1× sur la plupart des modèles, 0,05× sur Opus et Sonnet 5.5 et 5.6, 0,025× sur Fable 5.1 et 5.2 (page de tarifs d\'Anthropic, décembre 2026). Une valeur C.Read élevée indique que vous travaillez efficacement avec le même contenu.',
       },
       {
-        title: 'C.Write vs C.Read — ce que le ratio indique',
-        body:  'Facteur de réutilisation = C.Read ÷ C.Write. Ratio élevé → concentration approfondie, même contexte pour de nombreuses requêtes. Ratio faible → mode exploratoire, changements constants de contexte.\n\n≥ 8×  Concentration approfondie — excellent rendement du cache.\n3–8×  Équilibré — travail ciblé avec une certaine variété.\n1–3×  Exploratoire — nouveau contexte fréquent.\n< 1×  Réutilisation minimale — principalement de courtes sessions indépendantes.',
+        title: 'C.Write vs C.Read : ce que le ratio indique',
+        body:  'Facteur de réutilisation = C.Read ÷ C.Write. Ratio élevé → concentration approfondie, même contexte pour de nombreuses requêtes. Ratio faible → mode exploratoire, changements constants de contexte.\n\n≥ 8×  Concentration approfondie : excellent rendement du cache.\n3–8×  Équilibré : travail ciblé avec une certaine variété.\n1–3×  Exploratoire : nouveau contexte fréquent.\n< 1×  Réutilisation minimale : principalement de courtes sessions indépendantes.',
       },
       {
         title: 'Fenêtre de 5 h',
-        body:  'Fenêtre ancrée de 5 heures correspondant à la période de limitation de débit de Claude. Elle s\'ouvre avec votre premier message et dure exactement cinq heures. Une nouvelle fenêtre ne commence qu\'une fois ce délai entièrement écoulé — les fenêtres s\'enchaînent par blocs fixes de cinq heures ; une pause au milieu n\'en déclenche pas une nouvelle, et travailler sans interruption n\'en maintient pas une ouverte au-delà de ses cinq heures. Ce n\'est pas une fenêtre glissante des « cinq dernières heures ». Ceci est indépendant de la réinitialisation hebdomadaire : le plafond hebdomadaire se réinitialise selon son propre calendrier et ne force pas le démarrage d\'une nouvelle fenêtre de 5 heures au même moment.\n« Réinitialisation des 5 h de Claude dans : ~Xh Ym » décompte jusqu\'à la fin de la fenêtre ouverte.\n~ = approximation : les fichiers de session sont écrits après la fin de chaque réponse, et non au début de la session. Un décalage de 10 à 25 min est possible. Pour l\'heure exacte, consultez Claude Code ou claude.ai.',
+        body:  'Fenêtre ancrée de 5 heures correspondant à la période de limitation de débit de Claude. Elle s\'ouvre avec votre premier message et dure exactement cinq heures. Une nouvelle fenêtre ne commence qu\'une fois ce délai entièrement écoulé : les fenêtres s\'enchaînent par blocs fixes de cinq heures ; une pause au milieu n\'en déclenche pas une nouvelle, et travailler sans interruption n\'en maintient pas une ouverte au-delà de ses cinq heures. Ce n\'est pas une fenêtre glissante des « cinq dernières heures ». Ceci est indépendant de la réinitialisation hebdomadaire : le plafond hebdomadaire se réinitialise selon son propre calendrier et ne force pas le démarrage d\'une nouvelle fenêtre de 5 heures au même moment.\n« Réinitialisation des 5 h de Claude dans : ~Xh Ym » décompte jusqu\'à la fin de la fenêtre ouverte.\n~ = approximation : les fichiers de session sont écrits après la fin de chaque réponse, et non au début de la session. Un décalage de 10 à 25 min est possible. Pour l\'heure exacte, consultez Claude Code ou claude.ai.',
       },
       {
         title: 'Ce qui compte pour une limite',
@@ -839,11 +995,11 @@ const STRINGS = {
       },
       {
         title: 'Carte thermique d\'activité',
-        body:  'La grille de la page Today couvre votre semaine de facturation en cours. Une ligne par jour civil, une case par tranche de deux heures, douze cases par jour.\n\nElle compte huit lignes, pas sept : une semaine allant par exemple du dimanche 17:00 au dimanche suivant 17:00 touche huit dates, la première et la dernière ligne sont donc volontairement partielles. Les cases hors de la fenêtre sont dessinées comme de simples contours, ce qui rend visible la limite de votre cycle.\n\nLa couleur compare chaque case à votre propre bloc habituel de 2 heures : la moyenne de tous les blocs de 2 heures avec activité sur les jours conservés (la valeur est indiquée sous la grille). Faible signifie moins de la moitié, moyen jusqu\'à ce niveau, élevé jusqu\'au double, rouge plus du double. Jusqu\'à la 2.1, les cases étaient mesurées par rapport à une limite de 5 heures estimée, qui n\'existe plus. La nuance à l\'intérieur d\'une couleur indique où se situe la case dans sa tranche.\n\nTrois sortes de vide restent distinctes : hors de la fenêtre (contour seul), pas encore atteint (pâle) et réellement aucune activité (plein). Seule la dernière dit quelque chose sur le déroulement de votre semaine.\n\nÀ côté de la grille, Jours actifs compte les jours de cette semaine de facturation avec de l\'activité.',
+        body:  'La grille de la page Aujourd\'hui couvre votre semaine de facturation en cours. Une ligne par jour civil, une case par tranche de deux heures, douze cases par jour.\n\nElle compte huit lignes, pas sept : une semaine allant par exemple du dimanche 17:00 au dimanche suivant 17:00 touche huit dates, la première et la dernière ligne sont donc volontairement partielles. Les cases hors de la fenêtre sont dessinées comme de simples contours, ce qui rend visible la limite de votre cycle.\n\nLa couleur compare chaque case à votre propre bloc habituel de 2 heures : la moyenne de tous les blocs de 2 heures avec activité sur les jours conservés (la valeur est indiquée sous la grille). Faible signifie moins de la moitié, moyen jusqu\'à ce niveau, élevé jusqu\'au double, rouge plus du double. Jusqu\'à la 2.1, les cases étaient mesurées par rapport à une limite de 5 heures estimée, qui n\'existe plus. La nuance à l\'intérieur d\'une couleur indique où se situe la case dans sa tranche.\n\nTrois sortes de vide restent distinctes : hors de la fenêtre (contour seul), pas encore atteint (pâle) et réellement aucune activité (plein). Seule la dernière dit quelque chose sur le déroulement de votre semaine.\n\nÀ côté de la grille, Jours actifs compte les jours de cette semaine de facturation avec de l\'activité.',
       },
       {
         title: 'Exporter vos données',
-        body:  'Trois fichiers CSV : la vue des projets, la matrice jour par vault et les indicateurs clés. Deux chemins pour les obtenir, et ils n\'aboutissent pas au même endroit.\n\nBouton CSV dans l\'en-tête de la barre latérale — le plugin écrit les fichiers dans votre vault, dans le dossier défini sous Réglages → Dossier d\'export CSV. Le menu nomme ce dossier avant que vous cliquiez. Les mêmes exports figurent dans la palette de commandes sous « Export ».\n\nMenu CSV Export du tableau de bord — le tableau de bord est une page web, il remet donc le fichier au navigateur, et c\'est le navigateur qui décide où il atterrit, généralement votre dossier de téléchargements. Une page web ne peut pas choisir un dossier cible ; c\'est une règle du navigateur, pas une fonction manquante.\n\nLes deux chemins produisent des nombres bruts et des dates ISO, directement exploitables. Tout est généré localement — aucun envoi, aucun réseau, comme le reste du plugin.',
+        body:  'Quatre fichiers CSV : la vue des vaults, la matrice jour par vault, les indicateurs clés et l\'arborescence des projets. Deux chemins pour les obtenir, et ils n\'arrivent pas au même endroit.\n\nPage Reports de la barre latérale : le plugin écrit les fichiers dans votre vault, dans le dossier CSV indiqué sur cette page. Les mêmes exports se trouvent dans la palette de commandes sous « Export ».\n\nMenu CSV Export du tableau de bord : le tableau de bord est une page de navigateur, il confie donc le fichier à votre navigateur, qui décide où il va, en général votre dossier Téléchargements. Une page web ne peut pas choisir de dossier cible ; c\'est une règle du navigateur, pas une fonction manquante.\n\nLe format choisi sur la page Reports vaut pour les deux. International (virgule, point décimal) fonctionne partout. Excel européen (point-virgule, virgule décimale) est destiné à Excel en paramètres allemands, français, italiens ou espagnols, qui sinon met tout dans une seule colonne. Les dates restent au format ISO dans les deux cas. L\'arborescence des projets nécessite un dossier des projets (voir « Arborescence des projets »). Tout est généré localement, rien n\'est envoyé.',
       },
       {
         title: 'Réinitialisation hebdomadaire',
@@ -851,23 +1007,23 @@ const STRINGS = {
       },
       {
         title: 'Les trois vues temporelles',
-        body:  'Trois découpages indépendants des mêmes données — ils ne sont pas automatiquement imbriqués.\n\nDernière session de 5 heures — la fenêtre ancrée décrite plus haut. Elle est prise en compte dans votre limite d\'utilisation.\n\nCette session — toutes les entrées portant l\'ID de la session actuelle, quelle que soit la date. Une session Claude Code peut s\'étendre sur plusieurs jours. Si vous avez commencé une session hier et la poursuivez aujourd\'hui, Cette session affichera plus de tokens qu\'Aujourd\'hui. C\'est normal — la session s\'accumule au-delà des limites calendaires.\n\nAujourd\'hui — jour calendaire depuis minuit, indépendamment de la session d\'origine des tokens.\n\nLe sous-libellé sous chaque titre indique immédiatement son périmètre exact. Explication complète sur langeatn.de/media/token-usage/',
+        body:  'Trois découpages indépendants des mêmes données : ils ne sont pas automatiquement imbriqués.\n\nDernière session de 5 heures : la fenêtre ancrée décrite plus haut. Elle est prise en compte dans votre limite d\'utilisation.\n\nCette session : toutes les entrées portant l\'ID de la session actuelle, quelle que soit la date. Une session Claude Code peut s\'étendre sur plusieurs jours. Si vous avez commencé une session hier et la poursuivez aujourd\'hui, Cette session affichera plus de tokens qu\'Aujourd\'hui. C\'est normal : la session s\'accumule au-delà des limites calendaires.\n\nAujourd\'hui : jour calendaire depuis minuit, indépendamment de la session d\'origine des tokens.\n\nLe sous-libellé sous chaque titre indique immédiatement son périmètre exact. Explication complète sur langeatn.de/media/token-usage/',
       },
       {
         title: 'Vos dépassements et la fourchette',
-        body:  'Anthropic ne publie pas les limites en tokens. Jusqu\'à la 2.1, Token Usage les estimait à partir de vos propres dépassements. Nous avons comparé cette estimation aux pourcentages officiels pendant onze jours en octobre 2026 : pour la fenêtre de 5 heures, elle s\'écartait en moyenne de 36 points, et au moment où une fenêtre était officiellement pleine, l\'anneau affichait entre 61 et 217 %. C\'est pourquoi il n\'y a plus de limite estimée.\n\nCe qui reste, c\'est la fourchette : le nombre de tokens le plus bas et le plus élevé (entrée + sortie, du début de la fenêtre jusqu\'au dépassement) auquel votre fenêtre de 5 heures a été pleine jusqu\'ici. Elle montre à quel point l\'écart est réellement large. Avec le flux, le début de la fenêtre vient d\'Anthropic. Sans flux, il est reconstitué à partir de vos journaux et peut différer de quelques minutes si claude.ai ou un autre appareil a ouvert la fenêtre.',
+        body:  'Anthropic ne publie pas les limites en tokens. Jusqu\'à la 2.1, Token Usage les estimait à partir de vos propres dépassements. J\'ai comparé cette estimation aux pourcentages officiels pendant onze jours en octobre 2026 : pour la fenêtre de 5 heures, elle s\'écartait en moyenne de 36 points, et au moment où une fenêtre était officiellement pleine, l\'anneau affichait entre 61 et 217 %. C\'est pourquoi il n\'y a plus de limite estimée.\n\nCe qui reste, c\'est la fourchette : le nombre de tokens le plus bas et le plus élevé (entrée + sortie, du début de la fenêtre jusqu\'au dépassement) auquel votre fenêtre de 5 heures a été pleine jusqu\'ici. Elle montre à quel point l\'écart est réellement large. Avec le flux, le début de la fenêtre vient d\'Anthropic. Sans flux, il est reconstitué à partir de vos journaux et peut différer de quelques minutes si claude.ai ou un autre appareil a ouvert la fenêtre.',
       },
       {
         title: 'La barre latérale',
-        body:  'Une barre d\'icônes à gauche permet de passer entre quatre pages.\n\nToday — trois anneaux (fenêtre 5h, aujourd\'hui, cette semaine), la carte thermique d\'activité de la semaine de facturation en cours, votre dernière action et la répartition des tokens. Les anneaux de la fenêtre de 5 heures et de la semaine n\'affichent un pourcentage que s\'il vient d\'Anthropic, avec l\'heure du relevé. Sinon ils restent gris et montrent les tokens comptés et le temps jusqu\'à la réinitialisation. L\'anneau Aujourd\'hui affiche un multiple de votre journée habituelle. Tout ici provient d\'aujourd\'hui ou de la semaine en cours ; ce qui couvre une période plus longue se trouve volontairement ailleurs.\n\nCalendrier — les deux derniers mois sous forme de grilles mensuelles.\n\nAnalytics — les résumés sur 7 jours et N jours en tuiles KPI colorées avec sparklines, ainsi que la répartition par modèle.\n\nSettings — les mêmes réglages que dans l\'onglet des paramètres d\'Obsidian, sans quitter la barre latérale.\n\nDans l\'en-tête : Dashboard et Report génèrent des fichiers, CSV exporte dans votre vault, et la flèche actualise immédiatement.\n\nChacune des quatre lignes de tokens d\'Aujourd\'hui porte un repère compact — un point vert lorsque la valeur est proche de votre moyenne récente, une flèche ambre lorsqu\'elle est nettement plus élevée. La fenêtre de comparaison suit votre réglage de conservation des données Claude, pas un nombre de jours fixe.',
+        body:  'Une barre d\'icônes à gauche permet de passer entre cinq pages.\n\nAperçu : trois anneaux (fenêtre 5h, aujourd\'hui, cette semaine), la carte thermique d\'activité de la semaine de facturation en cours, votre dernière action et la répartition des tokens. Les anneaux de la fenêtre de 5 heures et de la semaine n\'affichent un pourcentage que s\'il vient d\'Anthropic, avec l\'heure du relevé. Sinon ils restent gris et montrent les tokens comptés et le temps jusqu\'à la réinitialisation. L\'anneau Aujourd\'hui affiche un multiple de votre journée habituelle. Tout ici provient d\'aujourd\'hui ou de la semaine en cours ; ce qui couvre une période plus longue se trouve volontairement ailleurs.\n\nCalendrier : les deux derniers mois sous forme de grilles mensuelles.\n\nAnalyse : les synthèses sur 7 jours et sur N jours sous forme de tuiles KPI colorées avec courbes de tendance, la répartition des modèles et, s\'il y en a eu, un encadré sur la compaction. 7 jours, c\'est aujourd\'hui et les six jours précédents ; N est la période du rapport.\n\nReports : tableau de bord, rapport Markdown, rapport des vaults et CSV, chacun avec son emplacement dans votre vault et la date de sa dernière création. La période du rapport et le format CSV se règlent aussi ici.\n\nParamètres : les mêmes réglages que dans l\'onglet des paramètres d\'Obsidian, sans quitter la barre latérale.\n\nDans l\'en-tête : la flèche force une actualisation immédiate, ⊟ passe à la vue mini avec seulement les trois anneaux (⊞ revient à la vue complète, tout comme Paramètres → Barre latérale), et ? ouvre cette aide.\n\nChacune des quatre lignes de tokens d\'Aujourd\'hui porte un repère compact : un point vert lorsque la valeur est proche de votre moyenne récente, une flèche ambre lorsqu\'elle est nettement plus élevée. La fenêtre de comparaison suit votre réglage de conservation des données Claude, pas un nombre de jours fixe.',
       },
       {
         title: 'Calendrier d\'activité',
-        body:  'La page Calendrier dans la barre d\'icônes affiche les deux derniers mois l\'un sous l\'autre. Deux plutôt qu\'un, car en début de mois une seule grille ne montre qu\'une poignée de jours utiles et masque précisément la montée en charge que l\'on cherche. Les flèches déplacent la paire vers le passé, aussi loin que l\'archive le permet ; le calendrier ne va jamais dans le futur.\n\nChaque jour passé porte une pastille colorée, pondérée par rapport à votre propre moyenne quotidienne récente : vert en dessous, ambre autour, rouge pour un pic (2x ou plus). Les jours sans activité n\'ont pas de pastille. Un clic sur un jour ajoute une note privée — elle est stockée dans les réglages du plugin, jamais dans vos données de session.',
+        body:  'La page Calendrier dans la barre d\'icônes affiche les deux derniers mois l\'un sous l\'autre. Deux plutôt qu\'un, car en début de mois une seule grille ne montre qu\'une poignée de jours utiles et masque précisément la montée en charge que l\'on cherche. Les flèches déplacent la paire vers le passé, aussi loin que l\'archive le permet ; le calendrier ne va jamais dans le futur.\n\nChaque jour passé porte une pastille colorée, pondérée par rapport à votre propre moyenne quotidienne récente : vert en dessous, ambre autour, rouge pour un pic (2x ou plus). Les jours sans activité n\'ont pas de pastille. Un clic sur un jour ajoute une note privée : elle est stockée dans les réglages du plugin, jamais dans vos données de session.',
       },
       {
         title: 'Modèles',
-        body:  'Haiku — le plus rapide et le moins cher, idéal pour les tâches rapides.\nSonnet — équilibre entre capacités et coût.\nOpus — le plus performant de la gamme Opus.\nFable — le modèle publié le plus performant d\'Anthropic, au coût le plus élevé.\n\nLa barre colorée sous le graphique sur 7 jours indique le modèle que vous avez réellement le plus utilisé au cours des 7 derniers jours.',
+        body:  'Haiku : le plus rapide et le moins cher, idéal pour les tâches rapides.\nSonnet : équilibre entre capacités et coût.\nOpus : le plus performant de la gamme Opus.\nFable : le modèle publié le plus performant d\'Anthropic, au coût le plus élevé.\n\nLa barre colorée sous le graphique sur 7 jours indique le modèle que vous avez réellement le plus utilisé au cours des 7 derniers jours.',
       },
       {
         title: 'Sessions',
@@ -875,23 +1031,31 @@ const STRINGS = {
       },
       {
         title: 'Vault Token Usage Controlling',
-        body:  'Si vous utilisez Claude Code sur plusieurs vaults Obsidian — un vault distinct par client, ou un vault personnel à côté d\'un vault professionnel —, la vue Projects du tableau de bord HTML répartit le total des tokens consommés par vault, et par sous-projet au sein d\'un vault chaque fois que votre répertoire de travail a changé pendant une session.\n\nChaque vault obtient sa propre ligne : total de tokens, part de la consommation globale, jours actifs, ainsi que premier et dernier jour d\'activité. Un tableau de détail jour par vault affiche la même répartition par jour calendaire, et un export autonome Vault_Token_Usage_Projects.md (palette de commandes ou réglages) est conçu pour les tableurs — utile pour répartir les coûts entre clients ou projets lors de la facturation.',
+        body:  'Si vous utilisez Claude Code sur plusieurs vaults Obsidian (un vault distinct par client, ou un vault personnel à côté d\'un vault professionnel), l\'onglet Vaults du tableau de bord HTML répartit le total des tokens consommés par vault, et par sous-dossier au sein d\'un vault chaque fois que votre répertoire de travail a changé pendant une session.\n\nChaque vault obtient sa propre ligne : total de tokens, part de la consommation globale, jours actifs, ainsi que premier et dernier jour d\'activité. Un tableau de détail jour par vault affiche la même répartition par jour calendaire, et un export autonome Vault_Token_Usage_Projects.md (page Reports ou palette de commandes) est conçu pour les tableurs : utile pour répartir les coûts entre clients ou projets lors de la facturation.\n\nLes vaults montrent où Claude Code a été lancé. Pour les tokens par projet à l\'intérieur d\'un vault, voir « Arborescence des projets ».',
       },
       {
-        title: 'Détail par sous-projet',
-        body:  'La vue Projects du tableau de bord affiche par défaut une ligne par vault. Cochez « Show sub-project detail » au-dessus du tableau : chaque vault ayant de l\'activité dans des sous-dossiers reçoit alors une flèche de dépliage qui montre, directement dans le tableau, la répartition des tokens par sous-dossier (libellé, tokens, part du vault). Le tri continue de s\'appliquer aux lignes de vault ; les sous-lignes restent regroupées sous leur vault. La même répartition figure aussi dans l\'export Vault_Token_Usage_Projects.md.',
+        title: 'Détail par sous-dossier',
+        body:  'L\'onglet Vaults du tableau de bord affiche par défaut une ligne par vault. Cochez « Show sub-folder detail » au-dessus du tableau : chaque vault ayant de l\'activité dans des sous-dossiers reçoit alors une flèche de dépliage qui montre, directement dans le tableau, la répartition des tokens par sous-dossier (libellé, tokens, part du vault). Le tri continue de s\'appliquer aux lignes de vault ; les sous-lignes restent regroupées sous leur vault. La même répartition figure aussi dans l\'export Vault_Token_Usage_Projects.md.',
+      },
+      {
+        title: 'Arborescence des projets',
+        body:  'Définissez un dossier des projets (Paramètres → Dossier des projets ; Token Usage en propose un à partir de votre vault) : chaque sous-dossier et chaque note qu\'il contient devient un projet, sous forme d\'arborescence jusqu\'au sous-dossier le plus profond. Chaque nœud affiche ses propres tokens et le total avec ses sous-dossiers. Sans dossier des projets, rien n\'est attribué.\n\nChaque étape de Claude, c\'est-à-dire chaque requête à l\'API, est attribuée au dossier dans lequel elle a travaillé : les fichiers écrits comptent avant les fichiers lus, et parmi eux le dossier commun le plus profond l\'emporte. Une étape sans chemin, comme le texte d\'une réponse, va là où allait l\'étape précédente. Les étapes qui touchent plusieurs projets à la fois apparaissent sous Cross-project, le travail impossible à attribuer sous Unassigned, par exemple quand Claude Code a été lancé dans un dossier de code hors de votre vault. Les notes hors du dossier rejoignent un projet avec tu-project: Nom dans leur frontmatter. Les dossiers déplacés sont retrouvés par leur nom s\'il existe aujourd\'hui exactement un dossier de ce nom.\n\nTout ce qui fait avancer un projet compte pour lui, la recherche, la lecture et la discussion autant que l\'écriture de code ou de texte. Le tableau de bord indique aussi sur quoi repose chaque attribution. Direct : Claude a modifié un fichier du projet dans cette étape ou a continué juste après une telle étape, ou vous avez lié la note du projet dans votre demande. From context : Claude a lu dans le projet, a répondu avant de toucher un fichier, ou la session travaille surtout dans ce projet. Ces étapes appartiennent tout autant au projet, seule la nature de l\'indice change. Open : étapes dans plusieurs projets à la fois ou sans fichier dans votre dossier de projets. La part directe suit votre façon de travailler : une mise en œuvre avec beaucoup de modifications donne une part élevée, la recherche et la planification une part plus basse. Les deux comptent autant, les deux sont votre projet. La colonne % of total du tableau est la part de tous les tokens (ou du temps) sur la période choisie, sous-dossiers compris. Les lignes imbriquées se recoupent, seules les lignes d\'un même niveau s\'additionnent pour donner la ligne du dessus.\n\nL\'onglet Projects du tableau de bord montre l\'arborescence sur 7 jours, 30 jours, All ou Custom, par tokens ou par temps estimé avec Claude (les écarts de moins de 15 minutes entre les entrées du journal, toujours marqués ≈). Le statut vient de la note de dossier du projet ou d\'une note du dossier avec type: project. Le CSV Arborescence des projets contient les mêmes chiffres. Depuis votre vault, seuls les chemins de fichiers et les champs de frontmatter status, type et tu-project sont lus, jamais le texte de vos notes. Pour l\'arborescence, seuls les nombres de tokens et les chemins sont conservés, jamais ce que vous avez écrit.',
       },
       {
         title: 'Ce qui est mesuré',
-        body:  'Ce plugin lit ce que Claude Code écrit sur le disque. Toutes les façons d\'utiliser Claude Code sont donc couvertes : dans un terminal, dans Obsidian, dans un éditeur comme VS Code, ainsi que le mode agent intégré à l\'application de bureau Claude. Tout cela alimente les mêmes chiffres.\n\nCe qu\'il ne peut pas montrer, c\'est le chat classique — les conversations menées dans l\'application de bureau ou sur claude.ai. Aucun décompte de tokens n\'y est enregistré sur votre machine ; le seul indicateur disponible est un pourcentage arrondi de votre limite actuelle, et non les valeurs réelles sur lesquelles repose ce plugin.\n\nSi une journée vous semble donc plus chargée que ne le suggèrent les chiffres, c\'est généralement l\'explication : votre usage du chat compte dans la même limite, mais ne laisse aucune trace mesurable en local. C\'est aussi une raison pour laquelle la fourchette de vos dépassements est large, et pour laquelle seuls les pourcentages officiels disent où vous en êtes vraiment.',
+        body:  'Ce plugin lit ce que Claude Code écrit sur le disque. Toutes les façons d\'utiliser Claude Code sont donc couvertes : dans un terminal, dans Obsidian, dans un éditeur comme VS Code, ainsi que le mode agent intégré à l\'application de bureau Claude. Tout cela alimente les mêmes chiffres.\n\nCe qu\'il ne peut pas montrer, c\'est le chat classique : les conversations menées dans l\'application de bureau ou sur claude.ai. Aucun décompte de tokens n\'y est enregistré sur votre machine ; le seul indicateur disponible est un pourcentage arrondi de votre limite actuelle, et non les valeurs réelles sur lesquelles repose ce plugin.\n\nSi une journée vous semble donc plus chargée que ne le suggèrent les chiffres, c\'est généralement l\'explication : votre usage du chat compte dans la même limite, mais ne laisse aucune trace mesurable en local. C\'est aussi une raison pour laquelle la fourchette de vos dépassements est large, et pour laquelle seuls les pourcentages officiels disent où vous en êtes vraiment.',
+      },
+      {
+        title: 'Compaction',
+        body:  'Quand une conversation devient longue, Claude Code remplace son historique par un résumé : automatiquement, avec /compact ou après une longue pause. Écrire ce résumé est une requête à part entière. Claude relit toute la conversation, en grande partie depuis le cache de prompt, et écrit quelques milliers de tokens de résumé. La documentation d\'Anthropic cite la compaction comme l\'une des raisons pour lesquelles l\'utilisation augmente.\n\nClaude Code les enregistre dans un fichier séparé, à côté de la session (subagents/model-calls). Je n\'ai remarqué ce fichier qu\'avec Claude Code 2.1.346, et Anthropic en dit peu de choses. Depuis la 3.0, ce plugin lit ce fichier et compte les compactions dans chaque total, comme toute autre requête : fenêtre de 5 heures, aujourd\'hui, semaine, archive, tableau de bord. La page Analyse montre combien il y en a eu sur les 7 derniers jours et ce qu\'elles ont coûté.\n\nAnthropic n\'a pas documenté ce format de fichier. S\'il change, le plugin n\'en compte rien plutôt que de deviner. Les compactions plus anciennes sont comptées tant que Claude Code conserve leurs fichiers.',
       },
       {
         title: 'Archive et données à long terme',
-        body:  'Claude Code supprime automatiquement ses propres fichiers de session — 30 jours par défaut, ou selon la valeur définie sous cleanupPeriodDays dans les paramètres. Sans copie ailleurs, tout ce qui est plus ancien disparaît définitivement.\n\nL\'archive résout ce problème : chaque jour où vous utilisez Claude Code, le plugin écrit un petit fichier récapitulatif dans Token Usage Archive/ de votre vault — uniquement des totaux agrégés, jamais vos conversations réelles. Chaque fois que vous ouvrez Obsidian, il vérifie tous les jours encore disponibles et complète tout jour qui n\'a pas encore de fichier, y compris les écarts dus à une période où le plugin n\'était pas actif.\n\nLa limite honnête : l\'archive ne peut sauvegarder que ce qui existe encore au moment où vous ouvrez l\'application. Si Obsidian reste fermé plus longtemps que votre période de conservation, les jours intermédiaires disparaissent avant même que le plugin ait eu la chance de les voir — impossible d\'y remédier sans une exécution continue. Augmentez la conservation (Paramètres → Claude data retention) si vous ouvrez Obsidian moins d\'une fois par jour, pour donner au plugin une marge de sécurité plus large.',
+        body:  'Claude Code supprime automatiquement ses propres fichiers de session : 30 jours par défaut, ou selon la valeur définie sous cleanupPeriodDays dans les paramètres. Sans copie ailleurs, tout ce qui est plus ancien disparaît définitivement.\n\nL\'archive résout ce problème : chaque jour où vous utilisez Claude Code, le plugin écrit un petit fichier récapitulatif dans Token Usage Archive/ de votre vault : uniquement des totaux agrégés, jamais vos conversations réelles. Chaque fois que vous ouvrez Obsidian, il vérifie tous les jours encore disponibles et complète tout jour qui n\'a pas encore de fichier, y compris les écarts dus à une période où le plugin n\'était pas actif.\n\nDepuis la 3.0, chaque fichier quotidien conserve aussi les tokens par heure, chaque fenêtre de 5 heures, chaque dépassement et chaque relevé officiel, pour que l\'onglet Limits du tableau de bord puisse encore les afficher une fois que Claude Code a supprimé ses journaux. Si un dossier des projets est défini, il conserve aussi les tokens par dossier pour l\'onglet Projects. Avec le flux, les relevés officiels sont copiés tels quels dans un dossier Limits de l\'archive. Pour distinguer les ordinateurs, les lignes de projet et ces copies portent un identifiant d\'appareil aléatoire tiré de ~/.claude/token-usage-device.json, jamais le nom de votre ordinateur.\n\nLa limite honnête : l\'archive ne peut sauvegarder que ce qui existe encore au moment où vous ouvrez l\'application. Si Obsidian reste fermé plus longtemps que votre période de conservation, les jours intermédiaires disparaissent avant même que le plugin ait eu la chance de les voir : impossible d\'y remédier sans une exécution continue. Augmentez la conservation (Paramètres → Claude data retention) si vous ouvrez Obsidian moins d\'une fois par jour, pour donner au plugin une marge de sécurité plus large.',
       },
       {
         title: 'Aperçu des coûts (approximatif, USD)',
-        body:  'Input:        ~3 $ / 1 M de tokens (Sonnet)\nOutput:       ~15 $ / 1 M de tokens\nCache Write:  ~3,75 $ / 1 M de tokens (+25 %)\nCache Read:   ~0,30 $ / 1 M de tokens (−90 %)\n\nLe tarif réel dépend de votre forfait et du modèle. Ces chiffres illustrent pourquoi un facteur de réutilisation élevé réduit considérablement les coûts.\n\nCoût et limites sont deux choses distinctes, mais le cache intervient dans les deux : les écritures en cache comptent nettement pour les limites et les lectures un peu (voir « Ce qui compte pour une limite »). Une version précédente de ce texte affirmait que le cache ne comptait pas du tout. C\'était faux, c\'est corrigé dans la 2.5.',
+        body:  'Input:        ~2 $ / 1 M de tokens (Sonnet 5.6)\nOutput:       ~10 $ / 1 M de tokens\nCache Write:  ~2,50 $ / 1 M de tokens (5 min), ~4 $ (1 h)\nCache Read:   ~0,10 $ / 1 M de tokens (−95 %)\n\nLe tarif réel dépend de votre forfait et du modèle. Ces chiffres illustrent pourquoi un facteur de réutilisation élevé réduit considérablement les coûts.\n\nCoût et limites sont deux choses distinctes, mais le cache intervient dans les deux : les écritures en cache comptent nettement pour les limites et les lectures un peu (voir « Ce qui compte pour une limite »). Une version précédente de ce texte affirmait que le cache ne comptait pas du tout. C\'était faux, c\'est corrigé dans la 2.5.',
       },
     ],
   },
@@ -911,6 +1075,8 @@ const STRINGS = {
     calendarDay:      'Giorno di calendario · da mezzanotte',
     sevenDays:        '7 giorni',
     thirtyDays:       (n) => `${n} giorni`,
+    periodDays:       (n) => `${n} giorni`,
+    periodMonths:     (n) => `${n} mesi`,
     resetsIn:         (d) => `Le 5 ore di Claude si azzerano tra: ~${d}`,
     glossaryTitle:    'Glossario e concetti',
     glossarySub:      'Cosa significa ogni valore e come essi sono collegati',
@@ -924,6 +1090,10 @@ const STRINGS = {
     heatLegendLow:    'Basso',
     heatLegendEmpty:  'Nessuna attività',
     models:           'Modelli (ultimi 7 giorni)',
+    compactTitle:     'Compattazione (ultimi 7 giorni)',
+    compactLine:      (n, c, cr) => `${n} ${n === 1 ? 'riassunto' : 'riassunti'} · ${c} contati · ${cr} letti dalla cache`,
+    compactTip:       (n, c, cr, cw) => `${n} richieste di compattazione\nContati (input + output): ${c}\nLettura cache: ${cr}\nScrittura cache: ${cw}`,
+    compactNote:      'Già incluso in tutti i totali. Riassumere una conversazione lunga è una richiesta a sé e conta nel tuo utilizzo. Altro nel glossario (?) alla voce «Compattazione».',
     last5h:           'Finestra di 5 ore corrente',
     waiting:          'In attesa della prossima richiesta...',
     anchoredWindow:   'Finestra ancorata · conteggiata nel limite di utilizzo',
@@ -933,7 +1103,7 @@ const STRINGS = {
     noData:           'Token Usage: nessun dato disponibile sull\'utilizzo.',
     reportCreated:    'Report sull\'utilizzo del token creato.',
     reportFailed:     'Creazione del report non riuscita: ',
-    vaultReportCreated: 'Report Vault Token Usage Projects creato.',
+    vaultReportCreated: 'Report dei vault creato.',
     vaultReportFailed:  'Creazione del report vault non riuscita: ',
     dashOpened:       'Dashboard aperta nel browser.',
     dashFailed:       'Apertura della dashboard non riuscita: ',
@@ -949,34 +1119,45 @@ const STRINGS = {
     dateFmtDmy: 'Prima il giorno',
     dateFmtIso: 'ISO 8601',
     dateFmtMdy: 'Prima il mese',
+    settingSidebarView:     'Barra laterale',
+    settingSidebarViewDesc: 'La vista completa mostra tutte le pagine. La vista mini mostra solo i tre anelli di "Situazione attuale" (finestra di 5 h, oggi, questa settimana), per una barra laterale condivisa con molti altri plugin. Anche il piccolo pulsante nell\'intestazione della barra laterale cambia vista.',
+    sidebarFull: 'Vista completa',
+    sidebarMini: 'Vista mini',
+    toMiniTip:   'Passa alla vista mini',
+    toFullTip:   'Passa alla vista completa',
+    miniMenuTip: 'Dashboard, report ed esportazione CSV',
     settingRefresh:   'Intervallo di aggiornamento automatico (secondi)',
     settingRefreshDesc: 'Intervallo di polling di riserva. Il monitoraggio dei file rileva da solo le nuove risposte di Claude, al più tardi dopo 30 secondi. Questa è solo la soluzione di riserva.',
     settingReport:    'Percorso del report nel vault',
-    settingReportDesc: 'Percorso relativo al vault — il file si trova nella cartella del tuo vault, accanto alle tue note, e viene sovrascritto a ogni clic. Usa il pulsante per aprirne la posizione.',
+    settingReportDesc: 'Percorso relativo al vault: il file si trova nella cartella del tuo vault, accanto alle tue note, e viene sovrascritto a ogni clic. Usa il pulsante per aprirne la posizione.',
     settingVaultReport:    'Percorso del report vault nel vault',
-    settingVaultReportDesc: 'Percorso relativo al vault per la ripartizione per progetto/vault — un file separato dal report principale, utile da consegnare ai clienti come riferimento di utilizzo/fatturazione. Usa il pulsante per aprirne la posizione.',
+    settingVaultReportDesc: 'Percorso relativo al vault per la ripartizione per vault: un file separato dal report principale, utile da consegnare ai clienti come riferimento di utilizzo/fatturazione. Usa il pulsante per aprirne la posizione.',
     settingDash:      'Percorso della dashboard nel vault',
-    settingDashDesc:  'Percorso relativo al vault — il file si trova nella cartella del tuo vault, rigenerato a ogni clic e quindi aperto nel browser predefinito. Usa il pulsante per aprirne la posizione.',
+    settingDashDesc:  'Percorso relativo al vault: il file si trova nella cartella del tuo vault, rigenerato a ogni clic e quindi aperto nel browser predefinito. Usa il pulsante per aprirne la posizione.',
     settingArchive:        'Cartella archivio nel vault',
-    settingArchiveDesc:    'Cartella relativa al vault — si trova nella cartella del tuo vault, per i riepiloghi giornalieri di utilizzo, un piccolo file Markdown al giorno (solo aggregati, mai il contenuto grezzo delle sessioni). Consente di mantenere le tendenze a lungo termine anche dopo che Claude Code elimina i file di sessione originali. Usa il pulsante per aprirne la posizione.',
+    settingArchiveDesc:    'Cartella relativa al vault: si trova nella cartella del tuo vault, per i riepiloghi giornalieri di utilizzo, un piccolo file Markdown al giorno (solo aggregati, mai il contenuto grezzo delle sessioni). Consente di mantenere le tendenze a lungo termine anche dopo che Claude Code elimina i file di sessione originali. Usa il pulsante per aprirne la posizione.',
     activeDaysTitle:  'Giorni attivi',
     activeDaysSub:    'in questa settimana di fatturazione',
     csvBtnTitle:      'Esporta i file CSV nel tuo vault',
     csvMenuTarget:    (f) => `Scrive in: ${f}`,
-    csvMenuAll:       'Tutti e tre i file',
-    csvMenuProjects:  'Panoramica progetti',
+    csvMenuAll:       'Tutti e quattro i file',
+    csvMenuProjects:  'Panoramica vault',
     csvMenuDaily:     'Dettaglio giornaliero',
     csvMenuKpis:      'Indicatori chiave',
     settingCsv:       'Cartella di esportazione CSV nel vault',
-    settingCsvDesc:   'Cartella relativa al vault per le esportazioni CSV. Esegui uno dei comandi «Export … CSV» dalla palette dei comandi e i file arrivano qui. Anche la dashboard offre le stesse esportazioni, ma sono download del browser e finiscono dove li mette il browser — una pagina web non può scegliere una cartella.',
-    csvNoData:        'Nessun dato da esportare — apri prima la barra laterale Token Usage.',
+    settingCsvDesc:   'Cartella relativa al vault per le esportazioni CSV. Esegui uno dei comandi «Export … CSV» dalla palette dei comandi e i file arrivano qui. Anche la dashboard offre le stesse esportazioni, ma sono download del browser e finiscono dove li mette il browser: una pagina web non può scegliere una cartella.',
+    settingProjects:     'Cartella dei progetti',
+    settingProjectsDesc: 'Cartella relativa al vault le cui sottocartelle e note sono i tuoi progetti, più cartelle separate da virgole. Token Usage assegna i token di ogni passaggio alla cartella in cui Claude ha lavorato, come albero fino alla sottocartella più profonda. Vengono letti solo i percorsi dei file e i campi del frontmatter status, type e tu-project, mai il testo delle tue note. Vuoto: nessun albero dei progetti.',
+    settingProjectsHint: (f) => `Suggerimento dal tuo vault: ${f}`,
+    settingProjectsUse:  'Usa il suggerimento',
+    csvNoData:        'Nessun dato da esportare: apri prima la barra laterale Token Usage.',
     csvFolderFailed:  (f) => `Impossibile creare la cartella di esportazione: ${f}`,
     csvWritten:       (n, f) => `${n} file CSV scritti in ${f}`,
     settingArchiveEnabled:     'Abilita archivio giornaliero',
     settingArchiveEnabledDesc: 'Scrive automaticamente un file di riepilogo giornaliero. Disattiva se non vuoi che il plugin crei file nel tuo vault.',
     settingReportPeriod:     'Periodo del report',
-    settingReportPeriodDesc: 'Fino a quando indietro guardano dashboard e report. Oltre la conservazione dei dati Claude impostata, il periodo viene completato dall\'archivio giornaliero — i giorni recenti restano live, quelli più vecchi provengono da Token Usage Archive/.',
-    verdictHigh:      (d) => `Più alto della tua media di ${d} giorni per questo tipo — vale la pena controllare.`,
+    settingReportPeriodDesc: 'Fino a quando indietro guardano dashboard e report. Oltre la conservazione dei dati Claude impostata, il periodo viene completato dall\'archivio giornaliero: i giorni recenti restano live, quelli più vecchi provengono da Token Usage Archive/.',
+    verdictHigh:      (d) => `Più alto della tua media di ${d} giorni per questo tipo, vale la pena controllare.`,
     verdictNormal:    (d) => `Vicino alla tua media di ${d} giorni per questo tipo.`,
     tileTotal:        'Totale',
     tileCalls:        'Chiamate',
@@ -986,26 +1167,50 @@ const STRINGS = {
     railAnalytics:    'Analisi',
     railCalendar:     'Calendario',
     railSettings:     'Impostazioni',
+    railReports:      'Reports',
+    repIntro:         'Tutto ciò che il plugin può scrivere o aprire per te. I file nel vault vengono sovrascritti a ogni esecuzione.',
+    repPeriodDesc:    'Fino a quando indietro guardano la dashboard e i report. Imposta anche il gruppo di riquadri più lungo in Analisi. I giorni più vecchi vengono dall\'archivio giornaliero.',
+    repDashTitle:     'Dashboard',
+    repDashDesc:      'Grafici e tabelle nel browser: limiti, vault, progetti, sessioni. Un\'istantanea, ricostruita a ogni apertura.',
+    repDashBtn:       'Apri la dashboard',
+    repReportTitle:   'Report Markdown',
+    repReportDesc:    'Le cifre chiave come nota nel vault, leggibile in Obsidian e facile da collegare.',
+    repReportBtn:     'Crea il report',
+    repVaultTitle:    'Report dei vault',
+    repVaultDesc:     'I token per vault e sottocartella in una nota a parte, utile per fatturare a più clienti.',
+    repVaultBtn:      'Crea il report dei vault',
+    repCsvTitle:      'Esportazione CSV',
+    repCsvDesc:       'Tabelle per Excel o LibreOffice, scritte in una cartella del vault. La dashboard offre gli stessi file come download del browser.',
+    repFile:          'File nel vault',
+    repFolder:        'Cartella nel vault',
+    repNever:         'Non ancora creato',
+    settingCsvFormat: 'Formato',
+    csvFormatIntl:    'Internazionale (virgola, 1.5)',
+    csvFormatEu:      'Excel europeo (punto e virgola, 1,5)',
+    repCsvFormatDesc: 'Internazionale funziona ovunque. Scegli europeo se Excel mette tutto in una colonna, come con le impostazioni tedesche, francesi, italiane o spagnole.',
+    csvMenuPtree:     'Albero dei progetti',
+    settingMovedNote: 'Il periodo del report e i percorsi di dashboard, report e CSV ora si trovano nella pagina Reports (icona nella barra).',
+    repLast:          (w) => `Ultima creazione: ${w}`,
     settingReset:     'Reset settimanale',
-    settingResetDesc: 'Configurazione una tantum: esegui /usage in Claude Code, leggi quando viene azzerato il tuo limite settimanale e impostalo qui. Anthropic lo assegna per account — non è uguale per tutti. Fino ad allora il plugin presume domenica 18:00 e ogni valore settimanale può essere errato.',
-    settingResetAuto: (d) => `Rilevato automaticamente dal tuo superamento settimanale del ${d} — nessuna configurazione necessaria. Modificalo solo se sembra sbagliato.`,
-    settingResetFeed: (d) => `Preso dal feed ufficiale (lettura del ${d}), preciso al minuto e corretto anche dopo il cambio dell\'ora — nessuna configurazione necessaria. Un valore impostato qui sotto vale finché non coincide di nuovo con il feed.`,
+    settingResetDesc: 'Configurazione una tantum: esegui /usage in Claude Code, leggi quando viene azzerato il tuo limite settimanale e impostalo qui. Anthropic lo assegna per account: non è uguale per tutti. Fino ad allora il plugin presume domenica 18:00 e ogni valore settimanale può essere errato.',
+    settingResetAuto: (d) => `Rilevato automaticamente dal tuo superamento settimanale del ${d}, nessuna configurazione necessaria. Modificalo solo se sembra sbagliato.`,
+    settingResetFeed: (d) => `Preso dal feed ufficiale (lettura del ${d}), preciso al minuto e corretto anche dopo il cambio dell\'ora: nessuna configurazione necessaria. Un valore impostato qui sotto vale finché non coincide di nuovo con il feed.`,
     settingResetDone: (d) => `Impostato manualmente il ${d}. Aggiornalo se il reset cambia (per esempio dopo il cambio dell\'ora).`,
     calSun: 'Domenica', calMon: 'Lunedì', calTue: 'Martedì', calWed: 'Mercoledì',
     calThu: 'Giovedì', calFri: 'Venerdì', calSat: 'Sabato',
-    settingSource:    (p) => `Fonte: ${p} — nessuna chiave API richiesta.`,
+    settingSource:    (p) => `Fonte: ${p}, nessuna chiave API richiesta.`,
     settingCleanup:     'Conservazione dei dati Claude (giorni)',
     settingCleanupDesc: 'Determina per quanto tempo Claude Code conserva i file di sessione. Predefinito: 30 giorni. Per il controllo a lungo termine (andamento dei costi, confronto dei piani) consigliato: 90–180 giorni. Scrive direttamente nel file settings.json di Claude Code; prima di ogni modifica viene creato automaticamente un backup (.bak).',
     settingPathsHeading: 'Percorsi dei file',
     settingShowInFolder: 'Mostra nella cartella',
     settingShowInFolderFailed: 'Impossibile aprire il gestore file per questo percorso: ',
-    cleanupSaved:  (n) => `Conservazione aggiornata — Claude Code conserverà i file di sessione per ${n} giorni.`,
+    cleanupSaved:  (n) => `Conservazione aggiornata: Claude Code conserverà i file di sessione per ${n} giorni.`,
     cleanupFailed: 'Aggiornamento non riuscito: ',
     archiveBackfilled: (n) => `Token Usage ha archiviato ${n} giorni di cronologia.`,
     archiveDatesFixed: (n) => `Token Usage ha spostato ${n} giorni dell'archivio alla data corretta. Finora erano registrati un giorno prima.`,
     calPrev:          'Mese precedente',
     calNext:          'Mese successivo',
-    calNoteTitle:     (d) => `Nota — ${d}`,
+    calNoteTitle:     (d) => `Nota: ${d}`,
     calNotePlaceholder: 'Aggiungi una nota sul consumo di oggi (facoltativo)...',
     calNoteSave:      'Salva',
     calNoteDelete:    'Elimina nota',
@@ -1045,27 +1250,27 @@ const STRINGS = {
     helpSections: [
       {
         title: 'Token',
-        body:  'L\'unità fatturata da Claude. Ogni parola, segno di punteggiatura e spazio in un messaggio viene suddiviso in token — circa 4 caratteri o ¾ di parola ciascuno. Sia il tuo input SIA la risposta di Claude vengono conteggiati separatamente.',
+        body:  'L\'unità fatturata da Claude. Ogni parola, segno di punteggiatura e spazio in un messaggio viene suddiviso in token: circa 4 caratteri o ¾ di parola ciascuno. Sia il tuo input SIA la risposta di Claude vengono conteggiati separatamente.',
       },
       {
         title: 'Input & Output',
         body:  'Input = tutto ciò che invii (messaggio + cronologia della conversazione + prompt di sistema). Output = tutto ciò che Claude restituisce. I token Output costano in genere dalle 3 alle 5 volte i token input.',
       },
       {
-        title: 'C.Write — Cache Write',
-        body:  'Quando Claude elabora per la prima volta un contesto lungo, lo memorizza («scrive») in una cache del prompt. Ne esistono due tipi, con prezzi diversi: una scrittura di cache da 5 minuti costa 1,25 volte il prezzo dell\'input, una da 1 ora costa 2 volte. Nei nostri log, circa il 90 % delle scritture di cache di Claude Code in abbonamento era del tipo da 1 ora, mentre i subagenti scrivevano cache da 5 minuti. Passa il mouse sulla riga C.Write per vedere la ripartizione nel periodo. Le scritture di cache contano anche per il limite di 5 ore (vedi «Cosa conta per un limite»).',
+        title: 'C.Write: Cache Write',
+        body:  'Quando Claude elabora per la prima volta un contesto lungo, lo memorizza («scrive») in una cache del prompt. Ne esistono due tipi, con prezzi diversi: una scrittura di cache da 5 minuti costa 1,25 volte il prezzo dell\'input, una da 1 ora costa 2 volte. Nei miei log, circa il 90 % delle scritture di cache di Claude Code in abbonamento era del tipo da 1 ora, mentre i subagenti scrivevano cache da 5 minuti. Passa il mouse sulla riga C.Write per vedere la ripartizione nel periodo. Le scritture di cache contano anche per il limite di 5 ore (vedi «Cosa conta per un limite»).',
       },
       {
-        title: 'C.Read — Cache Read',
-        body:  'Ogni richiesta successiva che riutilizza lo stesso contesto memorizzato nella cache costa solo una frazione del prezzo dell\'input: 0,1 volte sulla maggior parte dei modelli, 0,05 volte su Opus 5.5 e Sonnet 5.5, 0,025 volte su Fable 5.1 (pagina dei prezzi di Anthropic, ottobre 2026). Un valore C.Read elevato indica che stai lavorando in modo efficiente con lo stesso materiale.',
+        title: 'C.Read: Cache Read',
+        body:  'Ogni richiesta successiva che riutilizza lo stesso contesto memorizzato nella cache costa solo una frazione del prezzo dell\'input: 0,1 volte sulla maggior parte dei modelli, 0,05 volte su Opus e Sonnet 5.5 e 5.6, 0,025 volte su Fable 5.1 e 5.2 (pagina dei prezzi di Anthropic, dicembre 2026). Un valore C.Read elevato indica che stai lavorando in modo efficiente con lo stesso materiale.',
       },
       {
-        title: 'C.Write vs C.Read — cosa indica il rapporto',
-        body:  'Fattore di riutilizzo = C.Read ÷ C.Write. Rapporto elevato → concentrazione profonda, stesso contesto per molte richieste. Rapporto basso → modalità esplorativa, continui cambi di contesto.\n\n≥ 8×  Concentrazione profonda — rendimento eccellente della cache.\n3–8×  Bilanciato — lavoro mirato con una certa varietà.\n1–3×  Esplorativo — nuovo contesto frequente.\n< 1×  Riutilizzo minimo — perlopiù brevi sessioni indipendenti.',
+        title: 'C.Write vs C.Read: cosa indica il rapporto',
+        body:  'Fattore di riutilizzo = C.Read ÷ C.Write. Rapporto elevato → concentrazione profonda, stesso contesto per molte richieste. Rapporto basso → modalità esplorativa, continui cambi di contesto.\n\n≥ 8×  Concentrazione profonda: rendimento eccellente della cache.\n3–8×  Bilanciato: lavoro mirato con una certa varietà.\n1–3×  Esplorativo: nuovo contesto frequente.\n< 1×  Riutilizzo minimo: perlopiù brevi sessioni indipendenti.',
       },
       {
         title: 'Finestra di 5 ore',
-        body:  'Finestra ancorata di 5 ore, corrispondente al periodo di rate limit di Claude. Si apre con il primo messaggio e dura esattamente cinque ore. Una nuova finestra inizia solo quando questo intervallo è trascorso del tutto — le finestre sono concatenate in blocchi fissi di cinque ore; una pausa a metà non ne avvia una nuova, e lavorare senza interruzioni non ne mantiene una aperta oltre le sue cinque ore. Non è una finestra mobile delle «ultime cinque ore». Questo è indipendente dal reset settimanale: il tetto settimanale si azzera secondo il proprio calendario e non forza l\'avvio di una nuova finestra di 5 ore nello stesso momento.\n«Al prossimo reset mancano: ~Xh Ym» conta alla rovescia fino alla fine della finestra aperta.\n~ = approssimazione: i file di sessione vengono scritti dopo il completamento di ogni risposta, non all\'avvio della sessione. Può esserci un ritardo di 10–25 minuti. Per l\'orario preciso, controlla Claude Code o claude.ai.',
+        body:  'Finestra ancorata di 5 ore, corrispondente al periodo di rate limit di Claude. Si apre con il primo messaggio e dura esattamente cinque ore. Una nuova finestra inizia solo quando questo intervallo è trascorso del tutto: le finestre sono concatenate in blocchi fissi di cinque ore; una pausa a metà non ne avvia una nuova, e lavorare senza interruzioni non ne mantiene una aperta oltre le sue cinque ore. Non è una finestra mobile delle «ultime cinque ore». Questo è indipendente dal reset settimanale: il tetto settimanale si azzera secondo il proprio calendario e non forza l\'avvio di una nuova finestra di 5 ore nello stesso momento.\n«Al prossimo reset mancano: ~Xh Ym» conta alla rovescia fino alla fine della finestra aperta.\n~ = approssimazione: i file di sessione vengono scritti dopo il completamento di ogni risposta, non all\'avvio della sessione. Può esserci un ritardo di 10–25 minuti. Per l\'orario preciso, controlla Claude Code o claude.ai.',
       },
       {
         title: 'Cosa conta per un limite',
@@ -1077,11 +1282,11 @@ const STRINGS = {
       },
       {
         title: 'Mappa di attività',
-        body:  'La griglia della pagina Today copre la tua settimana di fatturazione in corso. Una riga per giorno di calendario, una cella ogni due ore, dodici celle al giorno.\n\nHa otto righe, non sette: una settimana che va per esempio da domenica 17:00 alla domenica successiva 17:00 tocca otto date, quindi la prima e l\'ultima riga sono volutamente parziali. Le celle fuori dalla finestra sono disegnate come semplici contorni, così il confine del tuo ciclo resta visibile.\n\nIl colore confronta ogni cella con il tuo blocco tipico di 2 ore: la media di tutti i blocchi di 2 ore con attività sui giorni conservati (il valore è indicato sotto la griglia). Basso è meno della metà, medio fino a quel valore, alto fino al doppio, rosso più del doppio. Fino alla 2.1 le celle venivano misurate rispetto a un limite di 5 ore stimato, che non esiste più. La sfumatura all\'interno di un colore indica dove si trova la cella nella sua fascia.\n\nTre tipi di vuoto restano distinti: fuori dalla finestra (solo contorno), non ancora raggiunto (tenue) e davvero nessuna attività (pieno). Solo l\'ultimo dice qualcosa su come è andata la tua settimana.\n\nAccanto alla griglia, Giorni attivi conta i giorni di questa settimana di fatturazione con attività.',
+        body:  'La griglia della pagina Oggi copre la tua settimana di fatturazione in corso. Una riga per giorno di calendario, una cella ogni due ore, dodici celle al giorno.\n\nHa otto righe, non sette: una settimana che va per esempio da domenica 17:00 alla domenica successiva 17:00 tocca otto date, quindi la prima e l\'ultima riga sono volutamente parziali. Le celle fuori dalla finestra sono disegnate come semplici contorni, così il confine del tuo ciclo resta visibile.\n\nIl colore confronta ogni cella con il tuo blocco tipico di 2 ore: la media di tutti i blocchi di 2 ore con attività sui giorni conservati (il valore è indicato sotto la griglia). Basso è meno della metà, medio fino a quel valore, alto fino al doppio, rosso più del doppio. Fino alla 2.1 le celle venivano misurate rispetto a un limite di 5 ore stimato, che non esiste più. La sfumatura all\'interno di un colore indica dove si trova la cella nella sua fascia.\n\nTre tipi di vuoto restano distinti: fuori dalla finestra (solo contorno), non ancora raggiunto (tenue) e davvero nessuna attività (pieno). Solo l\'ultimo dice qualcosa su come è andata la tua settimana.\n\nAccanto alla griglia, Giorni attivi conta i giorni di questa settimana di fatturazione con attività.',
       },
       {
         title: 'Esportare i dati',
-        body:  'Tre file CSV: la panoramica progetti, la matrice giorno per vault e gli indicatori chiave. Due strade per ottenerli, e non finiscono nello stesso posto.\n\nPulsante CSV nell\'intestazione della barra laterale — il plugin scrive i file nel tuo vault, nella cartella impostata in Impostazioni → Cartella di esportazione CSV. Il menu indica quella cartella prima che tu clicchi. Le stesse esportazioni sono nella palette dei comandi sotto «Export».\n\nMenu CSV Export della dashboard — la dashboard è una pagina web, quindi consegna il file al browser, ed è il browser a decidere dove finisce, di solito la cartella dei download. Una pagina web non può scegliere una cartella di destinazione; è una regola del browser, non una funzione mancante.\n\nEntrambe le strade producono numeri grezzi e date ISO, pronti per essere elaborati. Tutto viene generato localmente — nessun caricamento, nessuna rete, come il resto del plugin.',
+        body:  'Quattro file CSV: la panoramica dei vault, la matrice giorno per vault, gli indicatori chiave e l\'albero dei progetti. Due strade per ottenerli, e non finiscono nello stesso posto.\n\nPagina Reports nella barra laterale: il plugin scrive i file nel tuo vault, nella cartella CSV indicata in quella pagina. Gli stessi export si trovano nella palette dei comandi sotto "Export".\n\nMenu CSV Export della dashboard: la dashboard è una pagina del browser, quindi passa il file al browser, che decide dove salvarlo, di solito la cartella Download. Una pagina web non può scegliere una cartella di destinazione; è una regola del browser, non una funzione mancante.\n\nIl formato scelto nella pagina Reports vale per entrambe le strade. Internazionale (virgola, punto decimale) funziona ovunque. Excel europeo (punto e virgola, virgola decimale) è per Excel con impostazioni tedesche, francesi, italiane o spagnole, che altrimenti mette tutto in una colonna. Le date restano in formato ISO in entrambi i casi. L\'albero dei progetti richiede una cartella dei progetti (vedi "Albero dei progetti"). Tutto viene generato in locale e non viene caricato nulla.',
       },
       {
         title: 'Reset settimanale',
@@ -1089,23 +1294,23 @@ const STRINGS = {
       },
       {
         title: 'Le tre viste temporali',
-        body:  'Tre viste indipendenti sugli stessi dati — non sono automaticamente annidate.\n\nUltima sessione di 5 ore — la finestra ancorata descritta sopra. Conta ai fini del limite di utilizzo.\n\nQuesta sessione — tutte le voci con l\'ID della sessione corrente, indipendentemente dalla data di calendario. Una sessione di Claude Code può durare più giorni. Se hai iniziato una sessione ieri e la stai ancora usando oggi, Questa sessione mostrerà più token di Oggi. È previsto — la sessione si accumula oltre i confini del calendario.\n\nOggi — giorno di calendario da mezzanotte, indipendentemente dalla sessione da cui provengono i token.\n\nIl sottotitolo sotto ogni titolo mostra subito l\'ambito esatto. Spiegazione completa su langeatn.de/media/token-usage/',
+        body:  'Tre viste indipendenti sugli stessi dati: non sono automaticamente annidate.\n\nUltima sessione di 5 ore: la finestra ancorata descritta sopra. Conta ai fini del limite di utilizzo.\n\nQuesta sessione: tutte le voci con l\'ID della sessione corrente, indipendentemente dalla data di calendario. Una sessione di Claude Code può durare più giorni. Se hai iniziato una sessione ieri e la stai ancora usando oggi, Questa sessione mostrerà più token di Oggi. È previsto: la sessione si accumula oltre i confini del calendario.\n\nOggi: giorno di calendario da mezzanotte, indipendentemente dalla sessione da cui provengono i token.\n\nIl sottotitolo sotto ogni titolo mostra subito l\'ambito esatto. Spiegazione completa su langeatn.de/media/token-usage/',
       },
       {
         title: 'I tuoi limiti raggiunti e l\'intervallo',
-        body:  'Anthropic non pubblica i limiti in token. Fino alla 2.1, Token Usage li stimava dai tuoi limiti raggiunti. Abbiamo confrontato questa stima con le percentuali ufficiali per undici giorni a ottobre 2026: per la finestra di 5 ore si discostava in media di 36 punti, e nel momento in cui una finestra era ufficialmente piena l\'anello segnava tra il 61 e il 217 per cento. Per questo non c\'è più un limite stimato.\n\nResta l\'intervallo: il numero di token più basso e più alto (input + output, dall\'inizio della finestra fino al limite) a cui la tua finestra di 5 ore si è riempita finora. Mostra quanto è davvero ampio. Con il feed l\'inizio della finestra viene da Anthropic. Senza feed viene ricostruito dai tuoi log e può differire di qualche minuto se claude.ai o un altro dispositivo ha aperto la finestra.',
+        body:  'Anthropic non pubblica i limiti in token. Fino alla 2.1, Token Usage li stimava dai tuoi limiti raggiunti. Ho confrontato questa stima con le percentuali ufficiali per undici giorni a ottobre 2026: per la finestra di 5 ore si discostava in media di 36 punti, e nel momento in cui una finestra era ufficialmente piena l\'anello segnava tra il 61 e il 217 per cento. Per questo non c\'è più un limite stimato.\n\nResta l\'intervallo: il numero di token più basso e più alto (input + output, dall\'inizio della finestra fino al limite) a cui la tua finestra di 5 ore si è riempita finora. Mostra quanto è davvero ampio. Con il feed l\'inizio della finestra viene da Anthropic. Senza feed viene ricostruito dai tuoi log e può differire di qualche minuto se claude.ai o un altro dispositivo ha aperto la finestra.',
       },
       {
         title: 'La barra laterale',
-        body:  'Una barra di icone a sinistra passa tra quattro pagine.\n\nToday — tre anelli (finestra 5h, oggi, questa settimana), la mappa di calore della settimana di fatturazione in corso, la tua ultima azione e la ripartizione dei token. Gli anelli della finestra di 5 ore e della settimana mostrano una percentuale solo se viene da Anthropic, con l\'ora della lettura. Altrimenti restano grigi e mostrano i token contati e il tempo al reset. L\'anello Oggi mostra un multiplo della tua giornata tipica. Tutto qui proviene da oggi o dalla settimana in corso; ciò che copre un periodo più lungo si trova volutamente altrove.\n\nCalendario — gli ultimi due mesi come griglie mensili.\n\nAnalytics — i riepiloghi su 7 giorni e N giorni come riquadri KPI colorati con sparkline, più la distribuzione per modello.\n\nSettings — le stesse impostazioni della scheda impostazioni di Obsidian, senza lasciare la barra laterale.\n\nNell\'intestazione: Dashboard e Report generano file, CSV esporta nel tuo vault, la freccia aggiorna subito.\n\nCiascuna delle quattro righe di token in Oggi porta un indicatore compatto — un punto verde quando il valore è vicino alla tua media recente, una freccia ambra quando è nettamente più alto. La finestra di confronto segue la tua impostazione di conservazione dei dati Claude, non un numero fisso di giorni.',
+        body:  'Una barra di icone a sinistra passa tra cinque pagine.\n\nPanoramica: tre anelli (finestra 5h, oggi, questa settimana), la mappa di calore della settimana di fatturazione in corso, la tua ultima azione e la ripartizione dei token. Gli anelli della finestra di 5 ore e della settimana mostrano una percentuale solo se viene da Anthropic, con l\'ora della lettura. Altrimenti restano grigi e mostrano i token contati e il tempo al reset. L\'anello Oggi mostra un multiplo della tua giornata tipica. Tutto qui proviene da oggi o dalla settimana in corso; ciò che copre un periodo più lungo si trova volutamente altrove.\n\nCalendario: gli ultimi due mesi come griglie mensili.\n\nAnalisi: i riepiloghi a 7 giorni e a N giorni come riquadri KPI colorati con mini grafici di tendenza, la distribuzione dei modelli e, se ce n\'è stata una, un riquadro sulla compattazione. 7 giorni sono oggi e i sei giorni precedenti; N è il periodo del report.\n\nReports: dashboard, report Markdown, report dei vault e CSV, ciascuno con la sua posizione nel vault e il momento dell\'ultima creazione. Anche il periodo del report e il formato CSV si impostano qui.\n\nImpostazioni: le stesse impostazioni della scheda impostazioni di Obsidian, senza lasciare la barra laterale.\n\nNell\'intestazione: la freccia forza un aggiornamento immediato, ⊟ passa alla vista mini con solo i tre anelli (⊞ torna indietro, come anche Impostazioni → Barra laterale) e ? apre questa guida.\n\nCiascuna delle quattro righe di token in Oggi porta un indicatore compatto: un punto verde quando il valore è vicino alla tua media recente, una freccia ambra quando è nettamente più alto. La finestra di confronto segue la tua impostazione di conservazione dei dati Claude, non un numero fisso di giorni.',
       },
       {
         title: 'Calendario attività',
-        body:  'La pagina Calendario nella barra di icone mostra gli ultimi due mesi uno sotto l\'altro. Due invece di uno, perché a inizio mese una sola griglia mostrerebbe pochi giorni utili e nasconderebbe proprio la rincorsa che si sta cercando. Le frecce spostano la coppia più indietro, fin dove arriva l\'archivio; il calendario non va mai nel futuro.\n\nOgni giorno passato ha un punto colorato, ponderato rispetto alla tua media giornaliera recente: verde sotto la media, ambra intorno ad essa, rosso per un picco (2x o più). I giorni senza attività non hanno punto. Un clic su un giorno aggiunge una nota privata — è salvata nelle impostazioni del plugin, mai nei tuoi dati di sessione.',
+        body:  'La pagina Calendario nella barra di icone mostra gli ultimi due mesi uno sotto l\'altro. Due invece di uno, perché a inizio mese una sola griglia mostrerebbe pochi giorni utili e nasconderebbe proprio la rincorsa che si sta cercando. Le frecce spostano la coppia più indietro, fin dove arriva l\'archivio; il calendario non va mai nel futuro.\n\nOgni giorno passato ha un punto colorato, ponderato rispetto alla tua media giornaliera recente: verde sotto la media, ambra intorno ad essa, rosso per un picco (2x o più). I giorni senza attività non hanno punto. Un clic su un giorno aggiunge una nota privata: è salvata nelle impostazioni del plugin, mai nei tuoi dati di sessione.',
       },
       {
         title: 'Modelli',
-        body:  'Haiku — il più veloce e conveniente, ideale per attività rapide.\nSonnet — equilibrio tra capacità e costo.\nOpus — il più capace della linea Opus.\nFable — il modello pubblicato più capace di Anthropic, con il costo più elevato.\n\nLa barra colorata sotto il grafico dei 7 giorni mostra quale modello hai effettivamente utilizzato di più negli ultimi 7 giorni.',
+        body:  'Haiku: il più veloce e conveniente, ideale per attività rapide.\nSonnet: equilibrio tra capacità e costo.\nOpus: il più capace della linea Opus.\nFable: il modello pubblicato più capace di Anthropic, con il costo più elevato.\n\nLa barra colorata sotto il grafico dei 7 giorni mostra quale modello hai effettivamente utilizzato di più negli ultimi 7 giorni.',
       },
       {
         title: 'Sessioni',
@@ -1113,23 +1318,31 @@ const STRINGS = {
       },
       {
         title: 'Vault Token Usage Controlling',
-        body:  'Se utilizzi Claude Code su più vault Obsidian — vault separati per cliente, oppure un vault personale accanto a uno di lavoro — la vista Projects della dashboard HTML suddivide il consumo totale di token per vault, e per sottoprogetto all\'interno di un vault ogni volta che la directory di lavoro è cambiata durante una sessione.\n\nOgni vault ottiene una propria riga: token totali, quota sul consumo complessivo, giorni attivi e primo/ultimo giorno di attività. Una tabella di dettaglio giorno per vault mostra la stessa suddivisione per giorno di calendario, e un export autonomo Vault_Token_Usage_Projects.md (Command Palette o Impostazioni) è pensato per i fogli di calcolo — utile per ripartire i costi tra clienti o progetti in fase di fatturazione.',
+        body:  'Se utilizzi Claude Code su più vault Obsidian (vault separati per cliente, oppure un vault personale accanto a uno di lavoro), la scheda Vaults della dashboard HTML suddivide il consumo totale di token per vault, e per sottocartella all\'interno di un vault ogni volta che la directory di lavoro è cambiata durante una sessione.\n\nOgni vault ottiene una propria riga: token totali, quota sul consumo complessivo, giorni attivi e primo/ultimo giorno di attività. Una tabella di dettaglio giorno per vault mostra la stessa suddivisione per giorno di calendario, e un export autonomo Vault_Token_Usage_Projects.md (pagina Reports o palette dei comandi) è pensato per i fogli di calcolo: utile per ripartire i costi tra clienti o progetti in fase di fatturazione.\n\nI vault mostrano dove è stato avviato Claude Code. Per i token per progetto all\'interno di un vault, vedi "Albero dei progetti".',
       },
       {
-        title: 'Dettaglio sottoprogetti',
-        body:  'La vista Projects della dashboard mostra per impostazione predefinita una riga per vault. Spunta "Show sub-project detail" sopra la tabella: ogni vault con attività in sottocartelle riceve una freccia di espansione che mostra, direttamente nella tabella, la suddivisione dei token per sottocartella (etichetta, token, quota sul vault). L\'ordinamento continua ad applicarsi alle righe di vault; le sottorighe restano raggruppate sotto il loro vault. La stessa suddivisione è disponibile anche nell\'export Vault_Token_Usage_Projects.md.',
+        title: 'Dettaglio sottocartelle',
+        body:  'La scheda Vaults della dashboard mostra per impostazione predefinita una riga per vault. Spunta "Show sub-folder detail" sopra la tabella: ogni vault con attività in sottocartelle riceve una freccia di espansione che mostra, direttamente nella tabella, la suddivisione dei token per sottocartella (etichetta, token, quota sul vault). L\'ordinamento continua ad applicarsi alle righe di vault; le sottorighe restano raggruppate sotto il loro vault. La stessa suddivisione è disponibile anche nell\'export Vault_Token_Usage_Projects.md.',
+      },
+      {
+        title: 'Albero dei progetti',
+        body:  'Imposta una cartella dei progetti (Impostazioni → Cartella dei progetti; Token Usage ne propone una dal tuo vault) e ogni sottocartella e nota al suo interno diventa un progetto, come albero fino alla sottocartella più profonda. Ogni nodo mostra i propri token e il totale con le sottocartelle. Senza cartella dei progetti non viene assegnato nulla.\n\nOgni passo di Claude, cioè ogni richiesta all\'API, va alla cartella in cui ha lavorato: i file scritti contano prima di quelli letti, e tra questi vince la cartella comune più profonda. Un passo senza percorso, come il testo di una risposta, va dove era andato il passo precedente. I passi che toccano più progetti insieme compaiono sotto Cross-project, il lavoro che non si può assegnare sotto Unassigned, per esempio quando Claude Code è stato avviato in una cartella di codice fuori dal tuo vault. Le note fuori dalla cartella entrano in un progetto con tu-project: Nome nel frontmatter. Le cartelle spostate vengono ritrovate tramite il nome, se oggi esiste esattamente una cartella con quel nome.\n\nTutto ciò che fa avanzare un progetto conta per il progetto, la ricerca, la lettura e la discussione quanto la scrittura di codice o testo. La dashboard indica anche su cosa si basa ogni assegnazione. Direct: Claude ha modificato un file del progetto in quel passo o ha proseguito subito dopo un passo del genere, oppure hai collegato la nota del progetto nella tua richiesta. From context: Claude ha letto nel progetto, ha risposto prima di toccare un file, oppure la sessione lavora soprattutto in questo progetto. Questi passi appartengono al progetto allo stesso modo, cambia solo il tipo di indizio. Open: passi in più progetti insieme o senza file nella tua cartella dei progetti. La quota diretta segue il tuo modo di lavorare: un lavoro operativo con molte modifiche dà una quota alta, ricerca e pianificazione una più bassa. Contano allo stesso modo, sono entrambi il tuo progetto. La colonna % of total della tabella è la quota di tutti i token (o del tempo) nel periodo scelto, sottocartelle comprese. Le righe annidate si sovrappongono, quindi solo le righe dello stesso livello sommate danno la riga sopra.\n\nLa scheda Projects della dashboard mostra l\'albero per 7 giorni, 30 giorni, All o Custom, per token o per tempo stimato con Claude (gli intervalli sotto i 15 minuti tra le voci del log, sempre segnati con ≈). Lo stato viene dalla nota della cartella del progetto o da una nota nella cartella con type: project. Il CSV Albero dei progetti ha gli stessi numeri. Dal tuo vault vengono letti solo i percorsi dei file e i campi del frontmatter status, type e tu-project, mai il testo delle tue note. Per l\'albero, dai log restano solo i numeri di token e i percorsi, mai quello che hai scritto.',
       },
       {
         title: 'Cosa viene misurato',
-        body:  'Questo plugin legge ciò che Claude Code scrive su disco. Sono quindi coperti tutti i modi in cui usi Claude Code: nel terminale, in Obsidian, in un editor come VS Code e nella modalità agente integrata nell\'app desktop di Claude. Tutto confluisce negli stessi numeri.\n\nCiò che non può mostrare è la chat normale — le conversazioni nell\'app desktop o su claude.ai. Lì nessun conteggio di token viene salvato sul tuo computer; l\'unico segnale disponibile è una percentuale arrotondata del limite attuale, non i valori reali su cui si basa questo plugin.\n\nQuindi, se una giornata sembra più intensa di quanto suggeriscano i numeri, di solito il motivo è questo: il consumo in chat incide sullo stesso limite, ma non lascia alcuna traccia misurabile in locale. È anche uno dei motivi per cui l\'intervallo dei tuoi limiti raggiunti è ampio, e per cui solo le percentuali ufficiali dicono dove ti trovi davvero.',
+        body:  'Questo plugin legge ciò che Claude Code scrive su disco. Sono quindi coperti tutti i modi in cui usi Claude Code: nel terminale, in Obsidian, in un editor come VS Code e nella modalità agente integrata nell\'app desktop di Claude. Tutto confluisce negli stessi numeri.\n\nCiò che non può mostrare è la chat normale: le conversazioni nell\'app desktop o su claude.ai. Lì nessun conteggio di token viene salvato sul tuo computer; l\'unico segnale disponibile è una percentuale arrotondata del limite attuale, non i valori reali su cui si basa questo plugin.\n\nQuindi, se una giornata sembra più intensa di quanto suggeriscano i numeri, di solito il motivo è questo: il consumo in chat incide sullo stesso limite, ma non lascia alcuna traccia misurabile in locale. È anche uno dei motivi per cui l\'intervallo dei tuoi limiti raggiunti è ampio, e per cui solo le percentuali ufficiali dicono dove ti trovi davvero.',
+      },
+      {
+        title: 'Compattazione',
+        body:  'Quando una conversazione diventa lunga, Claude Code sostituisce la cronologia con un riassunto: automaticamente, con /compact o dopo una pausa più lunga. Scrivere quel riassunto è una richiesta a sé. Claude rilegge tutta la conversazione, in gran parte dalla cache del prompt, e scrive qualche migliaio di token di riassunto. La documentazione di Anthropic indica la compattazione come uno dei motivi per cui l\'utilizzo cresce.\n\nClaude Code le registra in un file separato accanto alla sessione (subagents/model-calls). Ho notato questo file solo con Claude Code 2.1.346, e Anthropic ne dice poco. Dalla 3.0 questo plugin legge quel file e conta le compattazioni in ogni totale, come qualsiasi altra richiesta: finestra di 5 ore, oggi, settimana, archivio, dashboard. La pagina Analisi mostra quante ce ne sono state negli ultimi 7 giorni e quanto sono costate.\n\nAnthropic non ha documentato questo formato di file. Se cambia, il plugin non ne conta nulla invece di tirare a indovinare. Le compattazioni più vecchie contano finché Claude Code ne conserva i file.',
       },
       {
         title: 'Archivio e dati a lungo termine',
-        body:  'Claude Code elimina automaticamente i propri file di sessione — 30 giorni per impostazione predefinita, oppure il valore impostato in cleanupPeriodDays nelle impostazioni. Senza una copia altrove, tutto ciò che è più vecchio scompare definitivamente.\n\nL\'archivio risolve questo problema: ogni giorno in cui usi Claude Code, il plugin scrive un piccolo file di riepilogo in Token Usage Archive/ nel tuo vault — solo totali aggregati, mai le tue conversazioni reali. Ogni volta che apri Obsidian, controlla tutti i giorni ancora disponibili e completa qualsiasi giorno privo di file, comprese le lacune dovute a un periodo in cui il plugin non era attivo.\n\nIl limite onesto: l\'archivio può salvare solo ciò che esiste ancora al momento dell\'apertura dell\'app. Se Obsidian resta chiuso più a lungo del periodo di conservazione impostato, i giorni intermedi scompaiono prima ancora che il plugin abbia la possibilità di vederli — non c\'è modo di aggirare questo limite senza un\'esecuzione continua. Aumenta la conservazione (Impostazioni → Claude data retention) se apri Obsidian meno di una volta al giorno, per dare al plugin un margine di sicurezza più ampio.',
+        body:  'Claude Code elimina automaticamente i propri file di sessione: 30 giorni per impostazione predefinita, oppure il valore impostato in cleanupPeriodDays nelle impostazioni. Senza una copia altrove, tutto ciò che è più vecchio scompare definitivamente.\n\nL\'archivio risolve questo problema: ogni giorno in cui usi Claude Code, il plugin scrive un piccolo file di riepilogo in Token Usage Archive/ nel tuo vault: solo totali aggregati, mai le tue conversazioni reali. Ogni volta che apri Obsidian, controlla tutti i giorni ancora disponibili e completa qualsiasi giorno privo di file, comprese le lacune dovute a un periodo in cui il plugin non era attivo.\n\nDalla 3.0 ogni file giornaliero conserva anche i token per ora, ogni finestra di 5 ore, ogni limite raggiunto e ogni lettura ufficiale, così la scheda Limits della dashboard può mostrarli anche dopo che Claude Code ha cancellato i suoi log. Con una cartella dei progetti impostata conserva anche i token per cartella per la scheda Projects. Con il feed, le letture ufficiali vengono copiate senza modifiche in una cartella Limits dentro l\'archivio. Per distinguere i computer, le righe dei progetti e queste copie portano un ID dispositivo casuale da ~/.claude/token-usage-device.json, mai il nome del tuo computer.\n\nIl limite onesto: l\'archivio può salvare solo ciò che esiste ancora al momento dell\'apertura dell\'app. Se Obsidian resta chiuso più a lungo del periodo di conservazione impostato, i giorni intermedi scompaiono prima ancora che il plugin abbia la possibilità di vederli: non c\'è modo di aggirare questo limite senza un\'esecuzione continua. Aumenta la conservazione (Impostazioni → Claude data retention) se apri Obsidian meno di una volta al giorno, per dare al plugin un margine di sicurezza più ampio.',
       },
       {
         title: 'Panoramica dei costi (approssimativa, USD)',
-        body:  'Input:        ~3 $ / 1 M di token (Sonnet)\nOutput:       ~15 $ / 1 M di token\nCache Write:  ~3,75 $ / 1 M di token (+25%)\nCache Read:   ~0,30 $ / 1 M di token (−90%)\n\nIl prezzo effettivo dipende dal tuo piano e dal modello. Questi valori mostrano perché un fattore di riutilizzo elevato riduce significativamente i costi.\n\nCosto e limiti sono due cose diverse, ma la cache rientra in entrambi: le scritture in cache contano chiaramente per i limiti e le letture un po\' (vedi «Cosa conta per un limite»). Una versione precedente di questo testo diceva che la cache non contava affatto. Era sbagliato ed è corretto nella 2.5.',
+        body:  'Input:        ~2 $ / 1 M di token (Sonnet 5.6)\nOutput:       ~10 $ / 1 M di token\nCache Write:  ~2,50 $ / 1 M di token (5 min), ~4 $ (1 ora)\nCache Read:   ~0,10 $ / 1 M di token (−95%)\n\nIl prezzo effettivo dipende dal tuo piano e dal modello. Questi valori mostrano perché un fattore di riutilizzo elevato riduce significativamente i costi.\n\nCosto e limiti sono due cose diverse, ma la cache rientra in entrambi: le scritture in cache contano chiaramente per i limiti e le letture un po\' (vedi «Cosa conta per un limite»). Una versione precedente di questo testo diceva che la cache non contava affatto. Era sbagliato ed è corretto nella 2.5.',
       },
     ],
   },
@@ -1152,6 +1365,8 @@ const STRINGS = {
     calendarDay:      'Día natural · desde medianoche',
     sevenDays:        '7 días',
     thirtyDays:       (n) => `${n} días`,
+    periodDays:       (n) => `${n} días`,
+    periodMonths:     (n) => `${n} meses`,
     resetsIn:         (d) => `La ventana de 5 h de Claude se reinicia en: ~${d}`,
     glossaryTitle:    'Glosario y conceptos',
     glossarySub:      'Qué significa cada valor y cómo se relacionan',
@@ -1165,6 +1380,10 @@ const STRINGS = {
     heatLegendLow:    'Bajo',
     heatLegendEmpty:  'Sin actividad',
     models:           'Modelos (últimos 7 días)',
+    compactTitle:     'Compactación (últimos 7 días)',
+    compactLine:      (n, c, cr) => `${n} ${n === 1 ? 'resumen' : 'resúmenes'} · ${c} contados · ${cr} leídos de la caché`,
+    compactTip:       (n, c, cr, cw) => `${n} solicitudes de compactación\nContados (entrada + salida): ${c}\nLectura de caché: ${cr}\nEscritura de caché: ${cw}`,
+    compactNote:      'Ya incluido en todos los totales. Resumir una conversación larga es una solicitud propia y cuenta para tu uso. Más en el glosario (?) en «Compactación».',
     last5h:           'Ventana de 5 h actual',
     waiting:          'Esperando la siguiente petición...',
     anchoredWindow:   'Ventana anclada · cuenta para el límite de uso',
@@ -1174,7 +1393,7 @@ const STRINGS = {
     noData:           'Token Usage: todavía no hay datos.',
     reportCreated:    'Informe de Token Usage creado.',
     reportFailed:     'Error al crear el informe: ',
-    vaultReportCreated: 'Informe de proyectos de Token Usage creado.',
+    vaultReportCreated: 'Informe de vaults creado.',
     vaultReportFailed:  'Error al crear el informe del vault: ',
     dashOpened:       'Panel abierto en el navegador.',
     dashFailed:       'Error al abrir el panel: ',
@@ -1190,34 +1409,45 @@ const STRINGS = {
     dateFmtDmy: 'Día primero',
     dateFmtIso: 'ISO 8601',
     dateFmtMdy: 'Mes primero',
+    settingSidebarView:     'Barra lateral',
+    settingSidebarViewDesc: 'La vista completa muestra todas las páginas. La vista mini solo muestra los tres anillos de "Situación actual" (ventana de 5 h, hoy, esta semana), para una barra lateral compartida con muchos otros plugins. El pequeño botón en la cabecera de la barra lateral también cambia de vista.',
+    sidebarFull: 'Vista completa',
+    sidebarMini: 'Vista mini',
+    toMiniTip:   'Cambiar a la vista mini',
+    toFullTip:   'Cambiar a la vista completa',
+    miniMenuTip: 'Panel, informe y exportación CSV',
     settingRefresh:   'Intervalo de actualización automática (segundos)',
     settingRefreshDesc: 'Intervalo de sondeo de reserva. El vigilante de archivos detecta por sí solo las nuevas respuestas de Claude, a más tardar en 30 segundos. Esto es solo el respaldo.',
     settingReport:    'Ruta del informe en el vault',
-    settingReportDesc: 'Ruta relativa al vault — el archivo vive dentro de tu carpeta del vault, junto a tus notas, y se sobrescribe con cada clic. Usa el botón para abrir su ubicación.',
-    settingVaultReport:    'Ruta del informe de proyectos en el vault',
-    settingVaultReportDesc: 'Ruta relativa al vault para el desglose de uso por proyecto y vault — un archivo aparte del informe principal, útil para entregar a clientes como referencia de uso o facturación. Usa el botón para abrir su ubicación.',
+    settingReportDesc: 'Ruta relativa al vault: el archivo vive dentro de tu carpeta del vault, junto a tus notas, y se sobrescribe con cada clic. Usa el botón para abrir su ubicación.',
+    settingVaultReport:    'Ruta del informe de vaults en el vault',
+    settingVaultReportDesc: 'Ruta relativa al vault para el desglose de uso por vault: un archivo aparte del informe principal, útil para entregar a clientes como referencia de uso o facturación. Usa el botón para abrir su ubicación.',
     settingDash:      'Ruta del panel en el vault',
-    settingDashDesc:  'Ruta relativa al vault — el archivo vive dentro de tu carpeta del vault, se regenera con cada clic y se abre en tu navegador predeterminado. Usa el botón para abrir su ubicación.',
+    settingDashDesc:  'Ruta relativa al vault: el archivo vive dentro de tu carpeta del vault, se regenera con cada clic y se abre en tu navegador predeterminado. Usa el botón para abrir su ubicación.',
     settingArchive:        'Carpeta de archivo en el vault',
-    settingArchiveDesc:    'Carpeta relativa al vault — vive dentro de tu carpeta del vault y guarda resúmenes diarios de uso, un pequeño archivo Markdown por día (solo agregados, nunca el contenido de las sesiones). Permite conservar tendencias a largo plazo incluso después de que Claude Code borre los archivos de sesión originales. Usa el botón para abrir su ubicación.',
+    settingArchiveDesc:    'Carpeta relativa al vault: vive dentro de tu carpeta del vault y guarda resúmenes diarios de uso, un pequeño archivo Markdown por día (solo agregados, nunca el contenido de las sesiones). Permite conservar tendencias a largo plazo incluso después de que Claude Code borre los archivos de sesión originales. Usa el botón para abrir su ubicación.',
     activeDaysTitle:  'Días activos',
     activeDaysSub:    'en esta semana de facturación',
     csvBtnTitle:      'Exportar archivos CSV a tu vault',
     csvMenuTarget:    (f) => `Escribe en: ${f}`,
-    csvMenuAll:       'Los tres archivos',
-    csvMenuProjects:  'Resumen de proyectos',
+    csvMenuAll:       'Los cuatro archivos',
+    csvMenuProjects:  'Resumen de vaults',
     csvMenuDaily:     'Detalle diario',
     csvMenuKpis:      'Indicadores clave',
     settingCsv:       'Carpeta de exportación CSV en el vault',
-    settingCsvDesc:   'Carpeta relativa al vault para las exportaciones CSV. Ejecuta uno de los comandos «Export … CSV» desde la paleta de comandos y los archivos acaban aquí. El panel ofrece las mismas exportaciones, pero esas son descargas del navegador y van donde el navegador las deje — una página web no puede elegir carpeta.',
-    csvNoData:        'Todavía no hay datos para exportar — abre primero la barra lateral de Token Usage.',
+    settingCsvDesc:   'Carpeta relativa al vault para las exportaciones CSV. Ejecuta uno de los comandos «Export … CSV» desde la paleta de comandos y los archivos acaban aquí. El panel ofrece las mismas exportaciones, pero esas son descargas del navegador y van donde el navegador las deje: una página web no puede elegir carpeta.',
+    settingProjects:     'Carpeta de proyectos',
+    settingProjectsDesc: 'Carpeta relativa al vault cuyas subcarpetas y notas son tus proyectos, varias separadas por comas. Token Usage asigna los tokens de cada paso a la carpeta en la que trabajó Claude, como árbol hasta la subcarpeta más profunda. Solo se leen las rutas de los archivos y los campos del frontmatter status, type y tu-project, nunca el texto de tus notas. Vacío: sin árbol de proyectos.',
+    settingProjectsHint: (f) => `Sugerencia de tu vault: ${f}`,
+    settingProjectsUse:  'Usar la sugerencia',
+    csvNoData:        'Todavía no hay datos para exportar: abre primero la barra lateral de Token Usage.',
     csvFolderFailed:  (f) => `No se pudo crear la carpeta de exportación: ${f}`,
     csvWritten:       (n, f) => `${n} archivo(s) CSV escritos en ${f}`,
     settingArchiveEnabled:     'Activar archivo diario',
     settingArchiveEnabledDesc: 'Escribe automáticamente un archivo de resumen diario. Desactívalo si no quieres que el plugin cree archivos en tu vault.',
     settingReportPeriod:     'Periodo del informe',
-    settingReportPeriodDesc: 'Hasta dónde miran hacia atrás el panel y el informe. Más allá de tu retención de datos de Claude, esto se completa desde el archivo diario — los días recientes siguen en vivo, los antiguos vienen de Token Usage Archive/.',
-    verdictHigh:      (d) => `Más alto que tu media de ${d} días para este tipo — merece un vistazo.`,
+    settingReportPeriodDesc: 'Hasta dónde miran hacia atrás el panel y el informe. Más allá de tu retención de datos de Claude, esto se completa desde el archivo diario: los días recientes siguen en vivo, los antiguos vienen de Token Usage Archive/.',
+    verdictHigh:      (d) => `Más alto que tu media de ${d} días para este tipo, merece un vistazo.`,
     verdictNormal:    (d) => `Cerca de tu media de ${d} días para este tipo.`,
     tileTotal:        'Total',
     tileCalls:        'Llamadas',
@@ -1227,26 +1457,50 @@ const STRINGS = {
     railAnalytics:    'Analíticas',
     railCalendar:     'Calendario',
     railSettings:     'Ajustes',
+    railReports:      'Reports',
+    repIntro:         'Todo lo que el plugin puede escribir o abrir por ti. Los archivos del vault se sobrescriben en cada ejecución.',
+    repPeriodDesc:    'Hasta dónde miran atrás el dashboard y los informes. También fija el grupo de mosaicos más largo en Analíticas. Los días más antiguos vienen del archivo diario.',
+    repDashTitle:     'Dashboard',
+    repDashDesc:      'Gráficos y tablas en tu navegador: límites, vaults, proyectos, sesiones. Una instantánea, reconstruida cada vez que lo abres.',
+    repDashBtn:       'Abrir el dashboard',
+    repReportTitle:   'Informe Markdown',
+    repReportDesc:    'Las cifras clave como nota en tu vault, legible en Obsidian y fácil de enlazar.',
+    repReportBtn:     'Crear informe',
+    repVaultTitle:    'Informe de vaults',
+    repVaultDesc:     'Los tokens por vault y subcarpeta en una nota aparte, práctico para facturar a varios clientes.',
+    repVaultBtn:      'Crear informe de vaults',
+    repCsvTitle:      'Exportación CSV',
+    repCsvDesc:       'Tablas para Excel o LibreOffice, escritas en una carpeta de tu vault. El dashboard ofrece los mismos archivos como descargas del navegador.',
+    repFile:          'Archivo en el vault',
+    repFolder:        'Carpeta en el vault',
+    repNever:         'Aún no creado',
+    settingCsvFormat: 'Formato',
+    csvFormatIntl:    'Internacional (coma, 1.5)',
+    csvFormatEu:      'Excel europeo (punto y coma, 1,5)',
+    repCsvFormatDesc: 'Internacional funciona en todas partes. Elige europeo si Excel pone todo en una sola columna, como con la configuración alemana, francesa, italiana o española.',
+    csvMenuPtree:     'Árbol de proyectos',
+    settingMovedNote: 'El periodo del informe y las ubicaciones del dashboard, los informes y los CSV están ahora en la página Reports (icono en la barra).',
+    repLast:          (w) => `Última creación: ${w}`,
     settingReset:     'Reinicio semanal',
-    settingResetDesc: 'Configuración única: ejecuta /usage en Claude Code, mira cuándo se reinicia tu límite semanal e indícalo aquí. Anthropic lo asigna por cuenta — no es igual para todos. Hasta que lo hagas, el plugin supone domingo a las 18:00 y cualquier cifra semanal puede estar desviada.',
-    settingResetAuto: (d) => `Detectado automáticamente a partir de tu límite semanal alcanzado el ${d} — no hace falta configurar nada. Cámbialo abajo solo si parece incorrecto.`,
-    settingResetFeed: (d) => `Tomado del feed oficial (lectura del ${d}), exacto al minuto y correcto también tras un cambio de hora — no hace falta configurar nada. Un valor que fijes abajo vale hasta que vuelva a coincidir con el feed.`,
+    settingResetDesc: 'Configuración única: ejecuta /usage en Claude Code, mira cuándo se reinicia tu límite semanal e indícalo aquí. Anthropic lo asigna por cuenta: no es igual para todos. Hasta que lo hagas, el plugin supone domingo a las 18:00 y cualquier cifra semanal puede estar desviada.',
+    settingResetAuto: (d) => `Detectado automáticamente a partir de tu límite semanal alcanzado el ${d}, no hace falta configurar nada. Cámbialo abajo solo si parece incorrecto.`,
+    settingResetFeed: (d) => `Tomado del feed oficial (lectura del ${d}), exacto al minuto y correcto también tras un cambio de hora: no hace falta configurar nada. Un valor que fijes abajo vale hasta que vuelva a coincidir con el feed.`,
     settingResetDone: (d) => `Establecido manualmente el ${d}. Actualízalo si tu reinicio cambia (por ejemplo tras un cambio de hora).`,
     calSun: 'Domingo', calMon: 'Lunes', calTue: 'Martes', calWed: 'Miércoles',
     calThu: 'Jueves', calFri: 'Viernes', calSat: 'Sábado',
-    settingSource:    (p) => `Fuente: ${p} — no se necesita clave de API.`,
+    settingSource:    (p) => `Fuente: ${p}, no se necesita clave de API.`,
     settingCleanup:     'Retención de datos de Claude (días)',
     settingCleanupDesc: 'Controla cuánto tiempo conserva Claude Code los archivos de sesión. Por defecto: 30 días. Para control a largo plazo (tendencias de coste, comparación de contratos) se recomiendan 90–180 días. Escribe directamente en el settings.json de Claude Code; se crea automáticamente una copia (.bak) antes de cada cambio.',
     settingPathsHeading: 'Ubicaciones de archivos',
     settingShowInFolder: 'Mostrar en la carpeta',
     settingShowInFolderFailed: 'No se pudo abrir el explorador de archivos para esta ruta: ',
-    cleanupSaved:  (n) => `Retención actualizada — Claude Code conservará ahora los archivos de sesión durante ${n} días.`,
+    cleanupSaved:  (n) => `Retención actualizada: Claude Code conservará ahora los archivos de sesión durante ${n} días.`,
     cleanupFailed: 'Error al actualizar la retención: ',
     archiveBackfilled: (n) => `Token Usage archivó ${n} días de historial.`,
     archiveDatesFixed: (n) => `Token Usage movió ${n} días del archivo a su fecha correcta. Hasta ahora figuraban un día antes.`,
     calPrev:          'Mes anterior',
     calNext:          'Mes siguiente',
-    calNoteTitle:     (d) => `Nota — ${d}`,
+    calNoteTitle:     (d) => `Nota: ${d}`,
     calNotePlaceholder: 'Añade una nota sobre el uso de este día (opcional)...',
     calNoteSave:      'Guardar',
     calNoteDelete:    'Eliminar nota',
@@ -1286,27 +1540,27 @@ const STRINGS = {
     helpSections: [
       {
         title: 'Tokens',
-        body:  'La unidad que Claude factura. Cada palabra, signo de puntuación y espacio de un mensaje se divide en tokens — aproximadamente 4 caracteres o 3/4 de palabra cada uno. Se cuentan por separado TANTO lo que envías COMO la respuesta de Claude.',
+        body:  'La unidad que Claude factura. Cada palabra, signo de puntuación y espacio de un mensaje se divide en tokens: aproximadamente 4 caracteres o 3/4 de palabra cada uno. Se cuentan por separado TANTO lo que envías COMO la respuesta de Claude.',
       },
       {
         title: 'Entrada y salida',
         body:  'Entrada = todo lo que envías (mensaje + historial de la conversación + prompt del sistema). Salida = todo lo que Claude escribe de vuelta. Los tokens de salida suelen costar entre 3 y 5 veces más que los de entrada.',
       },
       {
-        title: 'C.Escritura — escritura en caché',
-        body:  'Cuando Claude procesa por primera vez un contexto largo, lo guarda («escribe») en una caché de prompts. Hay dos tipos con precios distintos: una escritura de caché de 5 minutos cuesta 1,25× el precio de entrada, una de 1 hora cuesta 2×. En nuestros propios registros, cerca del 90 % de las escrituras de caché de Claude Code con suscripción fueron del tipo de 1 hora, mientras que los subagentes escribían cachés de 5 minutos. Pasa el ratón por la fila C.Escritura para ver el reparto del periodo. Las escrituras de caché también cuentan para el límite de 5 horas (ver «Qué cuenta para un límite»).',
+        title: 'C.Escritura: escritura en caché',
+        body:  'Cuando Claude procesa por primera vez un contexto largo, lo guarda («escribe») en una caché de prompts. Hay dos tipos con precios distintos: una escritura de caché de 5 minutos cuesta 1,25× el precio de entrada, una de 1 hora cuesta 2×. En mis propios registros, cerca del 90 % de las escrituras de caché de Claude Code con suscripción fueron del tipo de 1 hora, mientras que los subagentes escribían cachés de 5 minutos. Pasa el ratón por la fila C.Escritura para ver el reparto del periodo. Las escrituras de caché también cuentan para el límite de 5 horas (ver «Qué cuenta para un límite»).',
       },
       {
-        title: 'C.Lectura — lectura de caché',
-        body:  'Cualquier petición posterior que reutilice el mismo contexto en caché cuesta solo una fracción del precio de entrada: 0,1× en la mayoría de los modelos, 0,05× en Opus 5.5 y Sonnet 5.5, 0,025× en Fable 5.1 (página de precios de Anthropic, octubre de 2026). Un valor alto de C.Lectura significa que estás trabajando de forma eficiente con el mismo material.',
+        title: 'C.Lectura: lectura de caché',
+        body:  'Cualquier petición posterior que reutilice el mismo contexto en caché cuesta solo una fracción del precio de entrada: 0,1× en la mayoría de los modelos, 0,05× en Opus y Sonnet 5.5 y 5.6, 0,025× en Fable 5.1 y 5.2 (página de precios de Anthropic, diciembre de 2026). Un valor alto de C.Lectura significa que estás trabajando de forma eficiente con el mismo material.',
       },
       {
-        title: 'C.Escritura vs C.Lectura — qué dice la proporción',
-        body:  'Factor de reutilización = C.Lectura ÷ C.Escritura. Proporción alta → concentración profunda, el mismo contexto en muchas peticiones. Proporción baja → modo exploratorio, cambios constantes de contexto.\n\n≥ 8×  Concentración profunda — excelente rendimiento de la caché.\n3–8×  Equilibrado — trabajo enfocado con algo de variedad.\n1–3×  Exploratorio — contexto nuevo con frecuencia.\n< 1×  Reutilización mínima — sobre todo sesiones cortas independientes.',
+        title: 'C.Escritura vs C.Lectura: qué dice la proporción',
+        body:  'Factor de reutilización = C.Lectura ÷ C.Escritura. Proporción alta → concentración profunda, el mismo contexto en muchas peticiones. Proporción baja → modo exploratorio, cambios constantes de contexto.\n\n≥ 8×  Concentración profunda: excelente rendimiento de la caché.\n3–8×  Equilibrado: trabajo enfocado con algo de variedad.\n1–3×  Exploratorio: contexto nuevo con frecuencia.\n< 1×  Reutilización mínima: sobre todo sesiones cortas independientes.',
       },
       {
         title: 'Ventana de 5 horas',
-        body:  'Ventana anclada de 5 horas que corresponde al periodo de límite de uso de Claude. Se abre con tu primer mensaje y dura exactamente cinco horas. Una nueva ventana empieza solo cuando ese plazo ha transcurrido por completo — las ventanas se encadenan en bloques fijos de cinco horas; una pausa a mitad de camino no abre una nueva, y trabajar sin interrupción no mantiene una abierta más allá de sus cinco horas. No es una ventana móvil de «las últimas cinco horas». Esto es independiente del reinicio semanal: el tope semanal se reinicia según su propio calendario y no obliga a que empiece una nueva ventana de 5 horas en ese mismo momento.\n«La ventana de 5 h de Claude se reinicia en: ~Xh Ym» cuenta atrás hasta el final de la ventana abierta.\n~ = aproximación: los archivos de sesión se escriben al completarse cada respuesta, no al iniciarse la sesión. Puede haber un retraso de 10 a 25 min. Para la hora exacta, consulta Claude Code o claude.ai.',
+        body:  'Ventana anclada de 5 horas que corresponde al periodo de límite de uso de Claude. Se abre con tu primer mensaje y dura exactamente cinco horas. Una nueva ventana empieza solo cuando ese plazo ha transcurrido por completo: las ventanas se encadenan en bloques fijos de cinco horas; una pausa a mitad de camino no abre una nueva, y trabajar sin interrupción no mantiene una abierta más allá de sus cinco horas. No es una ventana móvil de «las últimas cinco horas». Esto es independiente del reinicio semanal: el tope semanal se reinicia según su propio calendario y no obliga a que empiece una nueva ventana de 5 horas en ese mismo momento.\n«La ventana de 5 h de Claude se reinicia en: ~Xh Ym» cuenta atrás hasta el final de la ventana abierta.\n~ = aproximación: los archivos de sesión se escriben al completarse cada respuesta, no al iniciarse la sesión. Puede haber un retraso de 10 a 25 min. Para la hora exacta, consulta Claude Code o claude.ai.',
       },
       {
         title: 'Qué cuenta para un límite',
@@ -1318,11 +1572,11 @@ const STRINGS = {
       },
       {
         title: 'Mapa de actividad',
-        body:  'La cuadrícula de la página Today cubre tu semana de facturación en curso. Una fila por día natural, una celda cada dos horas, doce celdas por día.\n\nTiene ocho filas, no siete: una semana que va por ejemplo del domingo 17:00 al domingo siguiente 17:00 toca ocho fechas, así que la primera y la última fila son parciales a propósito. Las celdas fuera de la ventana se dibujan solo como contornos, lo que hace visible el límite de tu ciclo.\n\nEl color compara cada celda con tu propio bloque habitual de 2 horas: la media de todos los bloques de 2 horas con actividad en los días guardados (el valor aparece bajo la cuadrícula). Bajo es menos de la mitad, medio hasta ese valor, alto hasta el doble, rojo más del doble. Hasta la 2.1 las celdas se medían frente a un límite de 5 horas estimado, que ya no existe. El matiz dentro de un color indica dónde se sitúa la celda en su franja.\n\nTres tipos de vacío se mantienen separados: fuera de la ventana (solo contorno), aún no alcanzado (tenue) y realmente sin actividad (relleno). Solo el último dice algo sobre cómo fue tu semana.\n\nJunto a la cuadrícula, Días activos cuenta los días de esta semana de facturación con actividad.',
+        body:  'La cuadrícula de la página Hoy cubre tu semana de facturación en curso. Una fila por día natural, una celda cada dos horas, doce celdas por día.\n\nTiene ocho filas, no siete: una semana que va por ejemplo del domingo 17:00 al domingo siguiente 17:00 toca ocho fechas, así que la primera y la última fila son parciales a propósito. Las celdas fuera de la ventana se dibujan solo como contornos, lo que hace visible el límite de tu ciclo.\n\nEl color compara cada celda con tu propio bloque habitual de 2 horas: la media de todos los bloques de 2 horas con actividad en los días guardados (el valor aparece bajo la cuadrícula). Bajo es menos de la mitad, medio hasta ese valor, alto hasta el doble, rojo más del doble. Hasta la 2.1 las celdas se medían frente a un límite de 5 horas estimado, que ya no existe. El matiz dentro de un color indica dónde se sitúa la celda en su franja.\n\nTres tipos de vacío se mantienen separados: fuera de la ventana (solo contorno), aún no alcanzado (tenue) y realmente sin actividad (relleno). Solo el último dice algo sobre cómo fue tu semana.\n\nJunto a la cuadrícula, Días activos cuenta los días de esta semana de facturación con actividad.',
       },
       {
         title: 'Exportar tus datos',
-        body:  'Tres archivos CSV: el resumen de proyectos, la matriz día por vault y los indicadores clave. Dos caminos para obtenerlos, y acaban en sitios distintos.\n\nBotón CSV en la cabecera de la barra lateral — el plugin escribe los archivos en tu vault, en la carpeta configurada en Ajustes → Carpeta de exportación CSV. El menú indica esa carpeta antes de que hagas clic. Las mismas exportaciones están en la paleta de comandos bajo «Export».\n\nMenú CSV Export del panel — el panel es una página web, así que entrega el archivo al navegador y es el navegador quien decide dónde acaba, normalmente tu carpeta de descargas. Una página web no puede elegir carpeta de destino; es una regla del navegador, no una función que falte.\n\nAmbos caminos producen números en bruto y fechas ISO, listos para calcular. Todo se genera localmente — sin subidas, sin red, como el resto del plugin.',
+        body:  'Cuatro archivos CSV: el resumen de vaults, la matriz día por vault, los indicadores clave y el árbol de proyectos. Dos caminos para obtenerlos, y acaban en sitios distintos.\n\nPágina Reports de la barra lateral: el plugin escribe los archivos en tu vault, en la carpeta CSV indicada en esa página. Las mismas exportaciones están en la paleta de comandos, en "Export".\n\nMenú CSV Export del dashboard: el dashboard es una página del navegador, así que entrega el archivo al navegador, y este decide dónde se guarda, normalmente en tu carpeta de descargas. Una página web no puede elegir una carpeta de destino; es una regla del navegador, no una función que falte.\n\nEl formato elegido en la página Reports vale para ambos caminos. Internacional (coma, punto decimal) funciona en todas partes. Excel europeo (punto y coma, coma decimal) es para Excel con configuración alemana, francesa, italiana o española, que si no pone todo en una sola columna. Las fechas siguen en formato ISO en ambos casos. El árbol de proyectos necesita una carpeta de proyectos (ver "Árbol de proyectos"). Todo se genera en local y no se sube nada.',
       },
       {
         title: 'Reinicio semanal',
@@ -1330,19 +1584,19 @@ const STRINGS = {
       },
       {
         title: 'Las tres vistas temporales',
-        body:  'Tres cortes independientes de los mismos datos — no están anidados automáticamente.\n\nÚltima sesión de 5 horas — la ventana anclada descrita arriba. Cuenta para tu límite de uso.\n\nEsta sesión — todas las entradas con el ID de sesión actual, sin importar la fecha. Una sesión de Claude Code puede abarcar varios días. Si empezaste ayer y sigues en ella hoy, «Esta sesión» mostrará más tokens que «Hoy». Es lo esperado — la sesión acumula más allá de los límites del calendario.\n\nHoy — día natural desde medianoche, sin importar de qué sesión vengan los tokens.\n\nLa descripción bajo cada título muestra su alcance exacto de un vistazo. Explicación completa en langeatn.de/media/token-usage/',
+        body:  'Tres cortes independientes de los mismos datos: no están anidados automáticamente.\n\nÚltima sesión de 5 horas: la ventana anclada descrita arriba. Cuenta para tu límite de uso.\n\nEsta sesión: todas las entradas con el ID de sesión actual, sin importar la fecha. Una sesión de Claude Code puede abarcar varios días. Si empezaste ayer y sigues en ella hoy, «Esta sesión» mostrará más tokens que «Hoy». Es lo esperado: la sesión acumula más allá de los límites del calendario.\n\nHoy: día natural desde medianoche, sin importar de qué sesión vengan los tokens.\n\nLa descripción bajo cada título muestra su alcance exacto de un vistazo. Explicación completa en langeatn.de/media/token-usage/',
       },
       {
         title: 'Tus límites alcanzados y el rango',
-        body:  'Anthropic no publica los límites en tokens. Hasta la 2.1, Token Usage los estimaba a partir de tus propios límites alcanzados. Comparamos esa estimación con los porcentajes oficiales durante once días en octubre de 2026: en la ventana de 5 horas se desviaba de media 36 puntos, y en el momento en que una ventana estaba oficialmente llena el anillo marcaba entre el 61 y el 217 por ciento. Por eso ya no hay un límite estimado.\n\nLo que queda es el rango: el recuento de tokens más bajo y el más alto (entrada + salida, desde el inicio de la ventana hasta el límite) con el que tu ventana de 5 horas se ha llenado hasta ahora. Muestra lo amplio que es en realidad. Con el feed, el inicio de la ventana viene de Anthropic. Sin feed, se reconstruye a partir de tus registros y puede variar unos minutos si claude.ai u otro dispositivo abrió la ventana.',
+        body:  'Anthropic no publica los límites en tokens. Hasta la 2.1, Token Usage los estimaba a partir de tus propios límites alcanzados. Comparé esa estimación con los porcentajes oficiales durante once días en octubre de 2026: en la ventana de 5 horas se desviaba de media 36 puntos, y en el momento en que una ventana estaba oficialmente llena el anillo marcaba entre el 61 y el 217 por ciento. Por eso ya no hay un límite estimado.\n\nLo que queda es el rango: el recuento de tokens más bajo y el más alto (entrada + salida, desde el inicio de la ventana hasta el límite) con el que tu ventana de 5 horas se ha llenado hasta ahora. Muestra lo amplio que es en realidad. Con el feed, el inicio de la ventana viene de Anthropic. Sin feed, se reconstruye a partir de tus registros y puede variar unos minutos si claude.ai u otro dispositivo abrió la ventana.',
       },
       {
         title: 'La barra lateral',
-        body:  'Una barra de iconos a la izquierda cambia entre cuatro páginas.\n\nToday — tres anillos (ventana 5 h, hoy, esta semana), el mapa de actividad de la semana de facturación en curso, tu última acción y el desglose de tokens. Los anillos de la ventana de 5 horas y de la semana muestran un porcentaje solo si viene de Anthropic, con la hora de la lectura. Si no, se quedan grises y muestran los tokens contados y el tiempo hasta el reinicio. El anillo Hoy muestra un múltiplo de tu día habitual. Todo aquí es de hoy o de la semana en curso; lo que abarca más tiempo está deliberadamente en otro sitio.\n\nCalendario — los dos últimos meses como cuadrículas mensuales.\n\nAnalíticas — los resúmenes de 7 y N días como tarjetas KPI con minigráficos de tendencia, más la distribución por modelo.\n\nAjustes — los mismos ajustes que en la pestaña de configuración de Obsidian, sin salir de la barra lateral.\n\nEn la cabecera: Dashboard e Report generan archivos, CSV exporta a tu vault, y la flecha actualiza de inmediato.\n\nCada una de las cuatro filas de tokens de Today lleva un marcador compacto — un punto verde cuando el valor está cerca de tu media reciente, una flecha ámbar cuando es claramente más alto. La ventana de comparación sigue tu ajuste de retención de datos de Claude, no un número fijo de días.',
+        body:  'Una barra de iconos a la izquierda cambia entre cinco páginas.\n\nResumen: tres anillos (ventana 5 h, hoy, esta semana), el mapa de actividad de la semana de facturación en curso, tu última acción y el desglose de tokens. Los anillos de la ventana de 5 horas y de la semana muestran un porcentaje solo si viene de Anthropic, con la hora de la lectura. Si no, se quedan grises y muestran los tokens contados y el tiempo hasta el reinicio. El anillo Hoy muestra un múltiplo de tu día habitual. Todo aquí es de hoy o de la semana en curso; lo que abarca más tiempo está deliberadamente en otro sitio.\n\nCalendario: los dos últimos meses como cuadrículas mensuales.\n\nAnalíticas: los resúmenes de 7 días y de N días como mosaicos KPI de colores con minigráficos de tendencia, la distribución de modelos y, si la hubo, un recuadro sobre la compactación. 7 días son hoy y los seis días anteriores; N es el periodo del informe.\n\nReports: dashboard, informe Markdown, informe de vaults y CSV, cada uno con su ubicación en tu vault y cuándo se creó por última vez. El periodo del informe y el formato CSV también se ajustan aquí.\n\nAjustes: los mismos ajustes que en la pestaña de configuración de Obsidian, sin salir de la barra lateral.\n\nEn el encabezado: la flecha fuerza una actualización inmediata, ⊟ cambia a la vista mini con solo los tres anillos (⊞ vuelve atrás, igual que Ajustes → Barra lateral) y ? abre esta ayuda.\n\nCada una de las cuatro filas de tokens de Today lleva un marcador compacto: un punto verde cuando el valor está cerca de tu media reciente, una flecha ámbar cuando es claramente más alto. La ventana de comparación sigue tu ajuste de retención de datos de Claude, no un número fijo de días.',
       },
       {
         title: 'Calendario de actividad',
-        body:  'La página Calendario de la barra de iconos muestra los dos últimos meses uno debajo del otro. Dos en vez de uno, porque a principios de mes una sola cuadrícula mostraría apenas unos días útiles y ocultaría justo el arranque que se busca. Las flechas desplazan el par hacia atrás, hasta donde llegue el archivo; el calendario nunca va al futuro.\n\nCada día pasado lleva un punto de color ponderado respecto a tu media diaria reciente: verde por debajo, ámbar alrededor, rojo en un pico (2× o más). Los días sin actividad no tienen punto. Un clic en un día añade una nota privada — se guarda en los ajustes del plugin, nunca en tus datos de sesión.',
+        body:  'La página Calendario de la barra de iconos muestra los dos últimos meses uno debajo del otro. Dos en vez de uno, porque a principios de mes una sola cuadrícula mostraría apenas unos días útiles y ocultaría justo el arranque que se busca. Las flechas desplazan el par hacia atrás, hasta donde llegue el archivo; el calendario nunca va al futuro.\n\nCada día pasado lleva un punto de color ponderado respecto a tu media diaria reciente: verde por debajo, ámbar alrededor, rojo en un pico (2× o más). Los días sin actividad no tienen punto. Un clic en un día añade una nota privada: se guarda en los ajustes del plugin, nunca en tus datos de sesión.',
       },
       {
         title: 'Modelos',
@@ -1353,24 +1607,32 @@ const STRINGS = {
         body:  'Cada sesión de un proyecto de Claude Code tiene un ID único. Una sesión = un contexto de conversación continuo. La tabla de sesiones principales del panel ordena las sesiones por volumen total de tokens dentro de tu ventana de lectura configurada (30 días por defecto).',
       },
       {
-        title: 'Control de uso por vault y proyecto',
-        body:  'Claude Code registra en cada petición el directorio de trabajo desde el que se ejecutó. A partir de ahí, el plugin agrupa el uso por vault y por subproyecto — útil para facturar a varios clientes o para ver qué área de trabajo consume realmente tu presupuesto.\n\nEl panel muestra la vista por vault; la exportación Markdown separada añade el detalle por subproyecto.',
+        title: 'Control de uso por vault',
+        body:  'Claude Code registra en cada petición el directorio de trabajo desde el que se ejecutó. A partir de ahí, el plugin agrupa el uso por vault y por subcarpeta: útil para facturar a varios clientes o para ver qué área de trabajo consume realmente tu presupuesto.\n\nEl panel muestra la vista por vault; la exportación Markdown separada añade el detalle por subcarpeta.\n\nLos vaults muestran dónde se inició Claude Code. Para los tokens por proyecto dentro de un vault, ver "Árbol de proyectos".',
       },
       {
-        title: 'Detalle de subproyectos',
-        body:  'Dentro de un vault, el plugin distingue además las subcarpetas desde las que se ejecutaron las peticiones. La casilla del panel controla solo la legibilidad en pantalla — las exportaciones CSV y Markdown incluyen siempre el detalle completo.',
+        title: 'Detalle de subcarpetas',
+        body:  'Dentro de un vault, el plugin distingue además las subcarpetas desde las que se ejecutaron las peticiones. La casilla del panel controla solo la legibilidad en pantalla: las exportaciones CSV y Markdown incluyen siempre el detalle completo.',
+      },
+      {
+        title: 'Árbol de proyectos',
+        body:  'Elige una carpeta de proyectos (Ajustes → Carpeta de proyectos; Token Usage te propone una de tu vault) y cada subcarpeta y nota que contenga se convierte en un proyecto, en forma de árbol hasta la subcarpeta más profunda. Cada nodo muestra sus propios tokens y el total con sus subcarpetas. Sin carpeta de proyectos no se asigna nada.\n\nCada paso de Claude, es decir, cada solicitud a la API, va a la carpeta en la que trabajó: los archivos escritos cuentan antes que los leídos, y de ellos gana la carpeta común más profunda. Un paso sin ruta, como el texto de una respuesta, va donde fue el paso anterior. Los pasos que tocan varios proyectos a la vez aparecen como Cross-project, el trabajo que no se puede asignar como Unassigned, por ejemplo cuando Claude Code se inició en una carpeta de código fuera de tu vault. Las notas fuera de la carpeta se unen a un proyecto con tu-project: Nombre en su frontmatter. Las carpetas que moviste se encuentran de nuevo por su nombre si hoy existe exactamente una carpeta con ese nombre.\n\nTodo lo que hace avanzar un proyecto cuenta para él, la investigación, la lectura y la conversación tanto como escribir código o texto. El dashboard indica además en qué se basa cada asignación. Direct: Claude cambió un archivo del proyecto en ese paso o siguió justo después de un paso así, o enlazaste la nota del proyecto en tu pregunta. From context: Claude leyó en el proyecto, respondió antes de tocar un archivo, o la sesión trabaja sobre todo en este proyecto. Estos pasos pertenecen al proyecto igual que los demás, solo cambia el tipo de indicio. Open: pasos en varios proyectos a la vez o sin archivo en tu carpeta de proyectos. La parte directa sigue tu forma de trabajar: la ejecución con muchos cambios da una parte alta, la investigación y la planificación una más baja. Las dos cuentan igual, las dos son tu proyecto. La columna % of total de la tabla es la parte de todos los tokens (o del tiempo) en el periodo elegido, subcarpetas incluidas. Las filas anidadas se solapan, así que solo las filas del mismo nivel suman la fila de arriba.\n\nLa pestaña Projects del dashboard muestra el árbol para 7 días, 30 días, All o Custom, por tokens o por el tiempo estimado con Claude (los intervalos de menos de 15 minutos entre entradas del log, siempre marcados con ≈). El estado viene de la nota de carpeta del proyecto o de una nota en la carpeta con type: project. El CSV Árbol de proyectos tiene las mismas cifras. De tu vault solo se leen las rutas de archivos y los campos del frontmatter status, type y tu-project, nunca el texto de tus notas. Para el árbol, de los logs solo se guardan cifras de tokens y rutas, nunca lo que escribiste.',
       },
       {
         title: 'Qué se mide',
-        body:  'Este plugin lee lo que Claude Code escribe en disco, así que cubre todas las formas de usar Claude Code: en una terminal, dentro de Obsidian, en un editor como VS Code y el modo agente integrado en la aplicación de escritorio de Claude. Todo acaba en los mismos números.\n\nLo que no puede mostrar es el chat normal — las conversaciones en la aplicación de escritorio de Claude o en claude.ai. Esas nunca escriben recuentos de tokens en tu máquina; la única señal de uso disponible allí es un porcentaje redondeado de tu límite actual, no los recuentos reales sobre los que se construye este plugin.\n\nAsí que si un día parece más intenso de lo que sugieren las cifras, esa suele ser la razón: tu uso del chat cuenta para el mismo límite del plan, pero no deja rastro local que medir. También es una de las razones por las que el rango de tus límites alcanzados es amplio, y por las que solo los porcentajes oficiales dicen dónde estás realmente.',
+        body:  'Este plugin lee lo que Claude Code escribe en disco, así que cubre todas las formas de usar Claude Code: en una terminal, dentro de Obsidian, en un editor como VS Code y el modo agente integrado en la aplicación de escritorio de Claude. Todo acaba en los mismos números.\n\nLo que no puede mostrar es el chat normal: las conversaciones en la aplicación de escritorio de Claude o en claude.ai. Esas nunca escriben recuentos de tokens en tu máquina; la única señal de uso disponible allí es un porcentaje redondeado de tu límite actual, no los recuentos reales sobre los que se construye este plugin.\n\nAsí que si un día parece más intenso de lo que sugieren las cifras, esa suele ser la razón: tu uso del chat cuenta para el mismo límite del plan, pero no deja rastro local que medir. También es una de las razones por las que el rango de tus límites alcanzados es amplio, y por las que solo los porcentajes oficiales dicen dónde estás realmente.',
+      },
+      {
+        title: 'Compactación',
+        body:  'Cuando una conversación se alarga, Claude Code sustituye su historial por un resumen: automáticamente, con /compact o tras una pausa larga. Escribir ese resumen es una solicitud propia. Claude vuelve a leer toda la conversación, en su mayor parte desde la caché del prompt, y escribe unos miles de tokens de resumen. La documentación de Anthropic menciona la compactación como uno de los motivos por los que aumenta el uso.\n\nClaude Code las guarda en un archivo aparte, junto a la sesión (subagents/model-calls). Solo me di cuenta de ese archivo con Claude Code 2.1.346, y Anthropic dice poco al respecto. Desde la 3.0, este plugin lee ese archivo y cuenta las compactaciones en cada total, como cualquier otra solicitud: ventana de 5 horas, hoy, semana, archivo, dashboard. La página Analíticas muestra cuántas hubo en los últimos 7 días y cuánto costaron.\n\nAnthropic no ha documentado ese formato de archivo. Si cambia, el plugin no cuenta nada de él en lugar de adivinar. Las compactaciones más antiguas cuentan mientras Claude Code conserve sus archivos.',
       },
       {
         title: 'Archivo y datos a largo plazo',
-        body:  'Claude Code borra sus propios archivos de sesión automáticamente — 30 días por defecto, o lo que configures en cleanupPeriodDays en Ajustes. Sin una copia en otro sitio, todo lo anterior se pierde definitivamente.\n\nEl archivo resuelve esto: cada día que usas Claude Code, el plugin escribe un pequeño archivo de resumen en Token Usage Archive/ dentro de tu vault — solo totales agregados, nunca tus conversaciones. Cada vez que abres Obsidian, revisa todos los días todavía disponibles y rellena los que aún no tienen archivo, incluidos los huecos por haber estado cerrado un tiempo.\n\nEl límite honesto: el archivo solo puede guardar lo que todavía existe en el momento en que abres la aplicación. Si Obsidian permanece cerrado más tiempo que tu periodo de retención, los días intermedios desaparecen antes de que el plugin llegue a verlos — no hay forma de evitarlo sin ejecutarse de forma continua. Aumenta la retención (Ajustes → Retención de datos de Claude) si abres Obsidian menos de una vez al día, para darle un margen más amplio.',
+        body:  'Claude Code borra sus propios archivos de sesión automáticamente: 30 días por defecto, o lo que configures en cleanupPeriodDays en Ajustes. Sin una copia en otro sitio, todo lo anterior se pierde definitivamente.\n\nEl archivo resuelve esto: cada día que usas Claude Code, el plugin escribe un pequeño archivo de resumen en Token Usage Archive/ dentro de tu vault: solo totales agregados, nunca tus conversaciones. Cada vez que abres Obsidian, revisa todos los días todavía disponibles y rellena los que aún no tienen archivo, incluidos los huecos por haber estado cerrado un tiempo.\n\nDesde la 3.0 cada archivo diario guarda también los tokens por hora, cada ventana de 5 horas, cada límite alcanzado y cada lectura oficial, para que la pestaña Limits del dashboard pueda mostrarlos aunque Claude Code haya borrado sus logs. Con una carpeta de proyectos definida, guarda además los tokens por carpeta para la pestaña Projects. Con el feed, las lecturas oficiales se copian sin cambios en una carpeta Limits dentro del archivo. Para distinguir ordenadores, las filas de proyecto y estas copias llevan un ID de dispositivo aleatorio de ~/.claude/token-usage-device.json, nunca el nombre de tu ordenador.\n\nEl límite honesto: el archivo solo puede guardar lo que todavía existe en el momento en que abres la aplicación. Si Obsidian permanece cerrado más tiempo que tu periodo de retención, los días intermedios desaparecen antes de que el plugin llegue a verlos: no hay forma de evitarlo sin ejecutarse de forma continua. Aumenta la retención (Ajustes → Retención de datos de Claude) si abres Obsidian menos de una vez al día, para darle un margen más amplio.',
       },
       {
         title: 'Resumen de costes (aproximado, USD)',
-        body:  'Entrada:        ~3 $ / 1 M de tokens (Sonnet)\nSalida:         ~15 $ / 1 M de tokens\nC.Escritura:    ~3,75 $ / 1 M de tokens (+25 %)\nC.Lectura:      ~0,30 $ / 1 M de tokens (−90 %)\n\nEl precio real depende de tu plan y del modelo. Estas cifras muestran por qué un factor de reutilización alto reduce los costes de forma notable.\n\nCoste y límites son dos cosas distintas, pero la caché forma parte de ambos: las escrituras en caché cuentan claramente para los límites y las lecturas un poco (ver «Qué cuenta para un límite»). Una versión anterior de este texto decía que la caché no contaba en absoluto. Era incorrecto y está corregido en la 2.5.',
+        body:  'Entrada:        ~2 $ / 1 M de tokens (Sonnet 5.6)\nSalida:         ~10 $ / 1 M de tokens\nC.Escritura:    ~2,50 $ / 1 M de tokens (5 min), ~4 $ (1 h)\nC.Lectura:      ~0,10 $ / 1 M de tokens (−95 %)\n\nEl precio real depende de tu plan y del modelo. Estas cifras muestran por qué un factor de reutilización alto reduce los costes de forma notable.\n\nCoste y límites son dos cosas distintas, pero la caché forma parte de ambos: las escrituras en caché cuentan claramente para los límites y las lecturas un poco (ver «Qué cuenta para un límite»). Una versión anterior de este texto decía que la caché no contaba en absoluto. Era incorrecto y está corregido en la 2.5.',
       },
     ],
   },
@@ -1433,13 +1695,18 @@ const FIVE_H = 5 * 3_600_000;
 function csvSafeText(s) {
   return (/^[=+\-@\t\r]/.test(s) && !/^[-+]?\d+([.,]\d+)?%?$/.test(s)) ? "'" + s : s;
 }
-function csvCellNode(v) {
+// 2.7: `eu` = Excel European (semicolon between fields, decimal comma in numbers with a fraction).
+// A field holding the delimiter of either format is quoted, so both formats stay valid RFC 4180.
+function csvCellNode(v, eu) {
   if (v === null || v === undefined) return '';
-  const s = typeof v === 'number' ? String(v) : csvSafeText(String(v));
-  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  // Numbers are never quoted: the decimal comma of the European format is not its delimiter.
+  if (typeof v === 'number') return eu && !Number.isInteger(v) ? String(v).replace('.', ',') : String(v);
+  const s = csvSafeText(String(v));
+  return /[",;\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
-function csvFromNode(rows) {
-  return rows.map(r => r.map(csvCellNode).join(',')).join('\r\n');
+function csvFromNode(rows, fmt) {
+  const eu = fmt === 'excel-eu';
+  return rows.map(r => r.map(c => csvCellNode(c, eu)).join(eu ? ';' : ',')).join('\r\n');
 }
 // Byte-order mark, so Excel reads the file as UTF-8 — vault and folder names routinely carry
 // umlauts, which become mojibake without it.
@@ -1515,6 +1782,9 @@ function readRateLimitFeed(sinceMs) {
       if (!o || typeof o.ts !== 'number' || o.session === 'test') continue;
       if (sinceMs && o.ts < sinceMs) continue;
       const r = { ts: o.ts, h5: conv(o.h5), wk: conv(o.wk) };
+      // 2.7: who took the reading (statusline or poll) and with which model, kept for the archive.
+      if (typeof o.source === 'string' || typeof o.session === 'string') r.src = o.source || o.session;
+      if (typeof o.model === 'string') r.model = o.model;
       // 2.5: further windows Anthropic reports (for example a separate weekly limit for one
       // model, Claude Code changelog 2.1.283), written by the 2.5 scripts under "more".
       if (o.more && typeof o.more === 'object') {
@@ -1530,13 +1800,153 @@ function readRateLimitFeed(sinceMs) {
 
 // One official 5h window per distinct reset moment in the feed, oldest first. Two resets within
 // 15 minutes of each other are treated as the same window (guards against a reading that drifted).
+// Since 3.0 an anchor also carries `early`, the last early reset seen inside it (see earlyResets()).
 function feedWindowAnchors(feed) {
-  const resets = [...new Set((feed || []).filter(r => r.h5).map(r => r.h5.resets))].sort((a, b) => a - b);
+  const h5 = (feed || []).filter(r => r.h5);
+  const resets = [...new Set(h5.map(r => r.h5.resets))].sort((a, b) => a - b);
   const out = [];
   for (const end of resets) {
     const prev = out[out.length - 1];
     if (prev && end - prev.end < 15 * 60_000) continue;
     out.push({ start: end - FIVE_H, end });
+  }
+  for (const a of out) {
+    const er = earlyResets(h5.filter(r => r.h5.resets >= a.end && r.h5.resets - a.end < 15 * 60_000), 'h5');
+    if (er.length) a.early = er[er.length - 1];
+  }
+  return out;
+}
+
+// ── Early resets (3.0, 24.12.2026) ──────────────────────────────────────────────────────────
+// Anthropic can clear a limit before its reset time: over the holidays 2026 paid plans got one
+// free reset to use whenever they liked. It empties the 5h window and the week, and the reset
+// times stay as they were, so the reset time alone does not show it. What shows it is the
+// percentage: inside one window it only ever rises (310 of Björn's readings from October to
+// December, not one drop). So a clear drop with an unchanged reset time is an early reset.
+//
+// The status line of a second session can report an older, lower value. That one is followed by
+// the higher value again, so a drop that is undone within half an hour does not count.
+// The exact moment is unknown, it lies between the two readings (`from` and `to`).
+const EARLY_RESET_DROP    = 5;
+const EARLY_RESET_CONFIRM = 30 * 60_000;
+
+// rs: readings of ONE window, oldest first. key: 'h5' or 'wk'.
+function earlyResets(rs, key) {
+  const out = [];
+  for (let i = 1; i < rs.length; i++) {
+    const before = rs[i - 1][key].pct, after = rs[i][key].pct;
+    if (before - after < EARLY_RESET_DROP) continue;
+    let undone = false;
+    for (let j = i + 1; j < rs.length && rs[j].ts - rs[i].ts <= EARLY_RESET_CONFIRM; j++) {
+      if (rs[j][key].pct >= before - 1) { undone = true; break; }
+    }
+    if (!undone) out.push({ index: i, from: rs[i - 1].ts, to: rs[i].ts, before, after });
+  }
+  return out;
+}
+
+// ── Limit details for the daily archive (2.7, Björn 09.12.2026) ─────────────────────────────
+// "So genau wie irgend möglich und mit allen Details sichern": Claude Code deletes its logs after
+// cleanupPeriodDays and nobody keeps Anthropic's percentages, so without this the history of the
+// limits is lost (on 09.12. the 5h windows of August could no longer be measured). Per archived
+// day this keeps the hourly token buckets, every 5h window that OPENED that day (with its full
+// totals, also past midnight), every limit hit and every official reading. Only counts, times and
+// percentages, never conversation content (S-6.2).
+const LIMIT_DETAIL_VERSION = 1;
+
+// Local time with its UTC offset, e.g. 2026-12-09T08:12:05+01:00, so an archived moment stays
+// exact across DST and when the archive is read in another timezone.
+function isoLocal(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  const off = -d.getTimezoneOffset();
+  const a = Math.abs(off);
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+    + `${off >= 0 ? '+' : '-'}${p(Math.floor(a / 60))}:${p(a % 60)}`;
+}
+
+// entries: usage entries (any order), feed: readRateLimitFeed() output, hits: rateLimitEvents.
+// Returns Map(localDayTs -> { hours, windows, hits, readings }).
+function archiveLimitDetails(entries, feed, hits) {
+  const out = new Map();
+  const dayOf = (ts) => {
+    const d = dayStart(new Date(ts));
+    if (!out.has(d)) out.set(d, { hours: {}, windows: [], hits: [], readings: [] });
+    return out.get(d);
+  };
+  const asc = (entries || []).slice().sort((a, b) => a.timestamp - b.timestamp);
+  feed = feed || [];
+
+  // Hourly buckets, local clock hour (on the night clocks go back, both 02:00 hours share a bucket).
+  for (const e of asc) {
+    const h = String(entryHour(e)).padStart(2, '0');
+    const hours = dayOf(entryDay(e)).hours;
+    const b = hours[h] || (hours[h] = { input: 0, output: 0, cacheCreate: 0, cacheRead: 0, calls: 0 });
+    b.input += e.usage.input_tokens; b.output += e.usage.output_tokens;
+    b.cacheCreate += e.usage.cache_creation_input_tokens; b.cacheRead += e.usage.cache_read_input_tokens;
+    b.calls++;
+  }
+
+  // 5h windows: the same anchoring as the sidebar (windows5h), plus official windows from the feed
+  // that hold readings but no logged response (opened by a poll, claude.ai or another device).
+  const anchors = feedWindowAnchors(feed);
+  const wins = windows5h(asc, anchors).map(w => ({ start: w.start, end: w.end, official: !!w.official }));
+  for (const a of anchors) {
+    if (wins.some(w => w.start === a.start)) continue;
+    if (feed.some(r => r.h5 && r.ts >= a.start && r.ts < a.end)) wins.push({ start: a.start, end: a.end, official: true });
+  }
+  wins.sort((a, b) => a.start - b.start);
+  let i = 0;
+  for (const w of wins) {
+    const x = { start: isoLocal(w.start), end: isoLocal(w.end), official: w.official,
+      input: 0, output: 0, cacheCreate: 0, cacheRead: 0, calls: 0, models: {} };
+    while (i < asc.length && asc[i].timestamp < w.start) i++;
+    for (let j = i; j < asc.length && asc[j].timestamp < w.end; j++) {
+      const e = asc[j];
+      x.input += e.usage.input_tokens; x.output += e.usage.output_tokens;
+      x.cacheCreate += e.usage.cache_creation_input_tokens; x.cacheRead += e.usage.cache_read_input_tokens;
+      x.calls++;
+      const f = modelFamily(e.model);
+      x.models[f] = (x.models[f] || 0) + e.usage.input_tokens + e.usage.output_tokens;
+    }
+    const rs = feed.filter(r => r.h5 && r.ts >= w.start && r.ts < w.end);
+    if (rs.length) {
+      x.readings = rs.length;
+      x.firstPct = rs[0].h5.pct; x.firstAt = isoLocal(rs[0].ts);
+      x.lastPct = rs[rs.length - 1].h5.pct; x.lastAt = isoLocal(rs[rs.length - 1].ts);
+      x.maxPct = Math.max(...rs.map(r => r.h5.pct));
+      // 3.0: the limit was cleared inside this window, first and last reading do not belong together.
+      const er = earlyResets(rs, 'h5');
+      if (er.length) {
+        const l = er[er.length - 1];
+        x.earlyReset = { from: isoLocal(l.from), to: isoLocal(l.to), before: l.before, after: l.after };
+      }
+    }
+    const wh = (hits || []).filter(h => h.type !== 'weekly' && h.timestamp >= w.start && h.timestamp < w.end);
+    if (wh.length) { x.hits = wh.length; x.hitAt = isoLocal(Math.min(...wh.map(h => h.timestamp))); }
+    dayOf(w.start).windows.push(x);
+  }
+
+  // Limit hits, exact duplicates (same moment and type) once.
+  const seen = new Set();
+  for (const h of (hits || []).slice().sort((a, b) => a.timestamp - b.timestamp)) {
+    const k = h.timestamp + '|' + h.type;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const x = { at: isoLocal(h.timestamp), type: h.type };
+    if (h.reset) x.reset = h.reset;
+    dayOf(h.timestamp).hits.push(x);
+  }
+
+  // Every official reading.
+  for (const r of feed) {
+    const x = { at: isoLocal(r.ts) };
+    if (r.src) x.source = r.src;
+    if (r.model) x.model = r.model;
+    if (r.h5) { x.h5 = r.h5.pct; x.h5Resets = isoLocal(r.h5.resets); }
+    if (r.wk) { x.wk = r.wk.pct; x.wkResets = isoLocal(r.wk.resets); }
+    if (r.more) { x.more = {}; for (const k of Object.keys(r.more)) x.more[k] = { pct: r.more[k].pct, resets: isoLocal(r.more[k].resets) }; }
+    dayOf(r.ts).readings.push(x);
   }
   return out;
 }
@@ -1556,8 +1966,9 @@ function windowHeatBand(ratio) {
 //
 // Up to 2.1 a slot was measured against the ESTIMATED 5h limit ("full burn": 40% of a 5h budget
 // per 2h slot). That estimate is gone in 2.5 ("percentages from Anthropic only"), so the slot is
-// now measured against the user's OWN usual 2-hour block (mean of all active 2h blocks over the
-// last 29 days), the same idea as the Today ring: half of usual, usual, twice usual, beyond.
+// now measured against the user's OWN usual 2-hour block (mean of all active 2h blocks over all
+// stored days before today, i.e. Claude Code's retention), the same idea as the Today ring: half
+// of usual, usual, twice usual, beyond.
 //
 // Still not relative to the busiest slot of the week — that would make the busiest slot red every
 // week, including a quiet one. Same trap as the week bar on 01.10.: relative height wearing
@@ -1669,6 +2080,29 @@ function fmtDurationLong(ms) {
 function dayStart(date) {
   const d = new Date(date); d.setHours(0, 0, 0, 0); return d.getTime();
 }
+// Local calendar day and hour of a log entry, worked out once per entry (2.7, step 4 phase 2,
+// 15.12.2026). Entries live in the parse cache across refreshes, so up to 2.6.1 every refresh
+// worked out the same day for the same 76,000 entries several times over (Auffälligkeit 8:
+// about a fifth of a full rebuild). Kept under Symbol keys, so JSON (dashboard, CSV) never sees
+// them. syncEntryZone() at the start of each refresh invalidates them if the time zone changed.
+const E_DAY = Symbol('tuDay'), E_HOUR = Symbol('tuHour'), E_GEN = Symbol('tuGen');
+let _entryGen = 0, _entryZone = null;
+function syncEntryZone() {
+  let z;
+  try { z = Intl.DateTimeFormat().resolvedOptions().timeZone + '|' + new Date(2026, 0, 1).getTimezoneOffset() + '|' + new Date(2026, 6, 1).getTimezoneOffset(); }
+  catch (e) { z = String(new Date(2026, 0, 1).getTimezoneOffset()); }
+  if (z !== _entryZone) { _entryZone = z; _entryGen++; }
+}
+function _entryMemo(e) {
+  if (e[E_GEN] === _entryGen) return;
+  const d = new Date(e.timestamp);
+  e[E_HOUR] = d.getHours();
+  d.setHours(0, 0, 0, 0);
+  e[E_DAY] = d.getTime();
+  e[E_GEN] = _entryGen;
+}
+function entryDay(e)  { _entryMemo(e); return e[E_DAY]; }
+function entryHour(e) { _entryMemo(e); return e[E_HOUR]; }
 function daysAgoTs(n) {
   const d = new Date(); d.setDate(d.getDate() - n); d.setHours(0, 0, 0, 0); return d.getTime();
 }
@@ -1979,6 +2413,44 @@ function billedEntry(e) {
 // billing-week total among weeks that actually hit the weekly limit — a conservative lower bound).
 // `anchors` (optional, 09.10.2026): official windows from the feed, so a hit inside a window that
 // opened outside the logs is measured from the real start, see windows5h().
+// Counted tokens (input + output) between two moments of a time-sorted entry list, without
+// walking the whole list each time (2.7, step 4 phase 2, 15.12.2026). Up to 2.6.1 every limit
+// hit, each of six weeks and each day of the billing week filtered all entries again; with
+// 76,000 entries and a hundred hits that was millions of steps per refresh. One running sum per
+// list, then two binary searches per question. Same integer sums as before. A list that is not
+// sorted ascending (never the case today) falls back to the old filter, so the result can never
+// silently go wrong.
+const _billedPrefixCache = new WeakMap();
+function _billedPrefix(sorted) {
+  let p = _billedPrefixCache.get(sorted);
+  if (p && p.n === sorted.length) return p;
+  const cum = new Float64Array(sorted.length + 1);
+  let ok = true;
+  for (let i = 0; i < sorted.length; i++) {
+    cum[i + 1] = cum[i] + billedEntry(sorted[i]);
+    if (i && sorted[i].timestamp < sorted[i - 1].timestamp) ok = false;
+  }
+  p = { n: sorted.length, cum, ok };
+  _billedPrefixCache.set(sorted, p);
+  return p;
+}
+function _firstIndexAtOrAfter(sorted, ts, strict) {
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (strict ? sorted[mid].timestamp <= ts : sorted[mid].timestamp < ts) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+// [from, to) when toInclusive is false, [from, to] when true.
+function billedBetween(sorted, from, to, toInclusive) {
+  const p = _billedPrefix(sorted);
+  if (!p.ok) return sorted.filter(e => e.timestamp >= from && (toInclusive ? e.timestamp <= to : e.timestamp < to)).reduce((s, e) => s + billedEntry(e), 0);
+  const a = _firstIndexAtOrAfter(sorted, from, false);
+  const b = _firstIndexAtOrAfter(sorted, to, !!toInclusive);
+  return b > a ? p.cum[b] - p.cum[a] : 0;
+}
+
 function computeRateLimitEstimates(rateLimitEvents, entries30sorted, now, anchors) {
   const rlRaw = (rateLimitEvents || []).slice().sort((a, b) => a.timestamp - b.timestamp);
   const rlDeduped = [];
@@ -2012,17 +2484,15 @@ function computeRateLimitEstimates(rateLimitEvents, entries30sorted, now, anchor
     // No window found means the hit has no activity behind it inside the retained data
     // (e.g. its window opened before the retention cut-off). Counting it as 0 drops it from the
     // estimate through the > 50K filter below, which is the honest outcome: no data, no vote.
-    const tok5h = w
-      ? entries30sorted
-          .filter(e => e.timestamp >= w.start && e.timestamp <= ev.timestamp)
-          .reduce((s, e) => s + billedEntry(e), 0)
-      : 0;
+    // Same for a hit after an early reset (3.0): the window then holds more than one filling, and
+    // where the second one began is not known exactly.
+    const a     = w ? (anchors || []).find(x => x.start === w.start) : null;
+    const twice = !!(a && a.early && ev.timestamp >= a.early.to);
+    const tok5h = w && !twice ? billedBetween(entries30sorted, w.start, ev.timestamp, true) : 0;
     let tokWeek = 0;
     if (ev.type === 'weekly') {
       const wkStart = billingWeekStart(ev.timestamp);
-      tokWeek = entries30sorted
-        .filter(e => e.timestamp >= wkStart && e.timestamp <= ev.timestamp)
-        .reduce((s, e) => s + billedEntry(e), 0);
+      tokWeek = billedBetween(entries30sorted, wkStart, ev.timestamp, true);
     }
     return Object.assign({}, ev, { tok5h, tokWeek });
   });
@@ -2052,9 +2522,7 @@ function computeRateLimitEstimates(rateLimitEvents, entries30sorted, now, anchor
   for (let i = 5; i >= 0; i--) {
     const wStart = curWkStart - i * 7 * 86_400_000;
     const wEnd   = wStart + 7 * 86_400_000;
-    const wTok   = entries30sorted
-      .filter(e => e.timestamp >= wStart && e.timestamp < wEnd)
-      .reduce((s, e) => s + billedEntry(e), 0);
+    const wTok   = billedBetween(entries30sorted, wStart, wEnd, false);
     const hitWeekly = rlEvents.some(r => r.type === 'weekly' && r.timestamp >= wStart && r.timestamp < wEnd);
     const wLabel = fmtDate(wStart, 'short') + '–' + fmtDate(wEnd - 86_400_000, 'short');
     weekBuckets.push({ label: wLabel, tokens: wTok, hitWeekly });
@@ -2074,20 +2542,24 @@ function computeRateLimitEstimates(rateLimitEvents, entries30sorted, now, anchor
   };
 }
 
-// Week Status (Phase 1) — where the current billing week stands: token totals per day so far, a
-// 3-day rolling-average forecast to Sunday 18:00, and an on-track verdict against the empirical
-// weekly-limit estimate (same source as the Rate Limits section — Anthropic publishes no
-// official number, so this is always an estimate, never a hard fact).
-function computeWeekStatus(entries30sorted, now, weeklyLimitEst, avgDailyFallback) {
+// Week Status — where the current billing week stands: token totals per 24-hour slice of the week
+// so far, a 3-day rolling-average forecast to the end of the user's own billing week (the weekly
+// reset from the settings or the feed, not a fixed Sunday 18:00), and an on-track verdict. Since
+// 2.5 `weeklyLimitEst` is the token-equivalent of the weekly limit derived from Anthropic's own
+// readings (computeOfficialLimits → official.weekLimit), never an estimate from the user's hits.
+// Without a feed it is null, and pct/verdict stay null/'neutral'. (Comment corrected in 2.7; up to
+// 2.6.1 it still described the pre-2.5 behaviour.)
+// `cleared` (3.0): tokens of this week that an early reset took off the limit again. They stay in
+// the counted totals, but no longer weigh against the limit.
+function computeWeekStatus(entries30sorted, now, weeklyLimitEst, avgDailyFallback, cleared) {
+  const off     = cleared || 0;
   const wkStart = billingWeekStart(now.getTime());
   const nowMs   = now.getTime();
   const days = [];
   for (let i = 0; i < 7; i++) {
     const from = wkStart + i * 86_400_000;
     const to   = from + 86_400_000;
-    const tokens = entries30sorted
-      .filter(e => e.timestamp >= from && e.timestamp < to)
-      .reduce((s, e) => s + billedEntry(e), 0);
+    const tokens = billedBetween(entries30sorted, from, to, false);
     const status = to <= nowMs ? 'past' : (from <= nowMs && nowMs < to ? 'current' : 'future');
     days.push({ tokens, status });
   }
@@ -2099,19 +2571,19 @@ function computeWeekStatus(entries30sorted, now, weeklyLimitEst, avgDailyFallbac
     : (avgDailyFallback || 0);
   const remainingDays = days.filter(x => x.status === 'future').length;
   const forecast       = soFar + dailyAvg * remainingDays;
-  const pct = weeklyLimitEst ? (forecast / weeklyLimitEst) * 100 : null;
+  const pct = weeklyLimitEst ? (Math.max(0, forecast - off) / weeklyLimitEst) * 100 : null;
   const verdict = pct === null ? 'neutral' : bandedVerdict(pct, [
     { upTo: 80,       key: 'good' },
     { upTo: 100,      key: 'warn' },
     { upTo: Infinity, key: 'bad'  },
   ]);
   const daysUntilExhausted = (weeklyLimitEst && dailyAvg > 0)
-    ? Math.max(0, (weeklyLimitEst - soFar) / dailyAvg)
+    ? Math.max(0, (weeklyLimitEst - Math.max(0, soFar - off)) / dailyAvg)
     : null;
   return {
     days, soFar, dailyAvg: Math.round(dailyAvg), remainingDays,
     forecast: Math.round(forecast), pct: pct !== null ? Math.round(pct) : null,
-    verdict, weeklyLimitEst, daysUntilExhausted,
+    verdict, weeklyLimitEst, daysUntilExhausted, cleared: Math.round(off),
   };
 }
 
@@ -2142,11 +2614,17 @@ function computeWeekStatus(entries30sorted, now, weeklyLimitEst, avgDailyFallbac
 // Readings at or above 100 % are not used either, nor anything after them in the same week
 // (2.5, Extra Usage, 20.10.2026): with usage credits work goes on past the limit, and dividing
 // those extra tokens by "100 %" would make the derived limit grow with every credit token.
+//
+// Early reset inside a week (3.0, see earlyResets()): the week falls into parts. In the first one
+// the limit is tokens since the week began, divided by the percentage. In a later one it is the
+// tokens between its first reading and the newest, divided by the rise in between, which needs no
+// exact reset moment. The newest part with a usable limit wins. Up to 2.6.1 the tokens of the
+// whole week were divided by the percentage after the reset, so the limit came out far too high.
 const FEED_MIN_PCT = 10;
 const FEED_WEEK_MS = 7 * 86_400_000;
 
 function computeOfficialLimits(feed, entriesAsc, nowMs) {
-  const res = { hasFeed: !!(feed && feed.length), lastReading: null, h5: null, wk: null, weekLimit: null, weekLimitSource: null };
+  const res = { hasFeed: !!(feed && feed.length), lastReading: null, h5: null, wk: null, weekLimit: null, weekLimitSource: null, weekEarlyReset: null };
   if (!res.hasFeed) return res;
   res.lastReading = feed[feed.length - 1].ts;
   const sumBetween = (from, to) => {
@@ -2180,12 +2658,20 @@ function computeOfficialLimits(feed, entriesAsc, nowMs) {
   }
   const weeks = [...byWeek.entries()].sort((a, b) => a[0] - b[0]).map(([resets, rs]) => {
     rs.sort((a, b) => a.ts - b.ts);
-    const cut = rs.findIndex(r => r.wk.pct >= 100);
-    const usable = (cut < 0 ? rs : rs.slice(0, cut)).filter(r => r.wk.pct >= FEED_MIN_PCT);
-    const base = usable[usable.length - 1] || null;
-    const tok = base ? sumBetween(resets - FEED_WEEK_MS, base.ts) : 0;
-    return { resets, readings: rs, last: rs[rs.length - 1], hitAt: cut >= 0 ? rs[cut].ts : null,
-      limit: (base && tok > 0) ? Math.round(tok / (base.wk.pct / 100)) : null };
+    const er    = earlyResets(rs, 'wk');
+    const parts = [0, ...er.map(x => x.index)].map((first, i, all) => {
+      const part    = rs.slice(first, all[i + 1]);           // undefined = to the end
+      const from    = i ? part[0].ts : resets - FEED_WEEK_MS;
+      const fromPct = i ? part[0].wk.pct : 0;
+      const cut     = part.findIndex(r => r.wk.pct >= 100);
+      const usable  = (cut < 0 ? part : part.slice(0, cut)).filter(r => r.wk.pct - fromPct >= FEED_MIN_PCT);
+      const base    = usable[usable.length - 1] || null;
+      const tok     = base ? sumBetween(from, base.ts) : 0;
+      return { hitAt: cut >= 0 ? part[cut].ts : null,
+        limit: (base && tok > 0) ? Math.round(tok / ((base.wk.pct - fromPct) / 100)) : null };
+    });
+    return { resets, readings: rs, last: rs[rs.length - 1], hitAt: parts[parts.length - 1].hitAt,
+      early: er[er.length - 1] || null, limit: parts.map(p => p.limit).filter(Boolean).pop() || null };
   });
   const cur  = weeks.find(w => w.resets - FEED_WEEK_MS <= nowMs && nowMs < w.resets) || null;
   // Last week's limit: the newest finished week with a usable limit, at most three weeks back.
@@ -2193,6 +2679,13 @@ function computeOfficialLimits(feed, entriesAsc, nowMs) {
   res.weekLimit       = (cur && cur.limit) || (prev && prev.limit) || null;
   res.weekLimitSource = (cur && cur.limit) ? 'feed-week' : (prev && prev.limit ? 'feed-lastweek' : null);
 
+  if (cur && cur.early) {
+    // What the reset took off: everything counted up to the first reading after it, minus what
+    // that reading still showed as used.
+    const upTo = sumBetween(cur.resets - FEED_WEEK_MS, cur.early.to);
+    res.weekEarlyReset = { from: cur.early.from, to: cur.early.to,
+      cleared: Math.max(0, upTo - (res.weekLimit || 0) * cur.early.after / 100) };
+  }
   if (cur) {
     const r = cur.last;
     if (r.wk.pct >= 100 || cur.hitAt) {
@@ -2248,7 +2741,8 @@ function computeLimitState(rateLimitEvents, entriesAsc, nowDate, avgDailyFallbac
   // where Anthropic says they did; without it they are rebuilt from the logs.
   const se         = rlEst.sessionEst;
   const span       = se ? { n: se.n, min: se.min, max: se.max, anchored: anchors.length > 0 } : null;
-  const weekStatus = computeWeekStatus(entriesAsc, nowDate, official.weekLimit, avgDailyFallback);
+  const weekStatus = computeWeekStatus(entriesAsc, nowDate, official.weekLimit, avgDailyFallback,
+    official.weekEarlyReset && official.weekEarlyReset.cleared);
   return { anchors, rlEst, official, span, weekLimit: official.weekLimit, weekLimitSource: official.weekLimitSource, weekStatus };
 }
 
@@ -2317,8 +2811,20 @@ function modelFamily(name) {
 // _buildArchiveContent()). Splitting one real vault into two rows is a guaranteed, everyday bug;
 // two different vaults colliding on the same last-folder-name is a rare, avoidable-by-renaming
 // edge case. Consistent label-keying accepts the latter risk to eliminate the former.
+// Same few working directories for tens of thousands of entries: remember each label once
+// (2.7, phase 2; measured 15.12.2026 at about a fifth of a full rebuild).
+const _vaultLabelCache = new Map();
 function vaultLabel(cwd) {
   if (!cwd) return 'Unknown';
+  let v = _vaultLabelCache.get(cwd);
+  if (v === undefined) {
+    v = vaultLabelUncached(cwd);
+    if (_vaultLabelCache.size > 5000) _vaultLabelCache.clear();
+    _vaultLabelCache.set(cwd, v);
+  }
+  return v;
+}
+function vaultLabelUncached(cwd) {
   const norm = String(cwd).replace(/[\\/]+$/, '');
   // Claude Desktop agent mode (v1.8): these sessions run in a generated sandbox whose cwd ends in
   // a technical "outputs" folder, so the generic last-segment rule would file every one of them
@@ -2341,6 +2847,574 @@ function modelDistribution(entries) {
   return Object.entries(counts)
     .map(([name, count]) => ({ name, count, tokens: tokens[name] || 0, pct: total > 0 ? Math.round(count / total * 100) : 0 }))
     .sort((a, b) => b.count - a.count);
+}
+
+// ── Project tree (2.7, phase 3) ───────────────────────────────────
+// Which project in the vault a step of Claude's work belongs to. Decided per step (one API call,
+// one response), not per prompt: in Björn's logs 320 of 2,601 prompts wrote into more than one
+// project, and giving each prompt to one project put almost 13 % of all tokens into the wrong
+// one (probe 16.12.2026, see "Release 2.7 Projektauswertung Planung"). Rules:
+//   1. A step that touches files goes to the deepest folder they share. Written files count
+//      before read ones, read ones before paths in shell commands. Writing is "sure", reading
+//      and commands are "estimated".
+//   2. A step whose strongest signal spans several projects (or the project folder itself, like
+//      a search over all of it) goes to its own row "cross-project", never to a guess.
+//   3. A step without a path (answer text, thinking) inherits from the step before it.
+//   4. Steps before the first file access: the note linked in the prompt ("sure"), otherwise the
+//      node of the first step with a file access ("estimated").
+//   5. A prompt without any path and without a linked note: the session's main node
+//      ("estimated"), otherwise "unassigned".
+// Only paths are kept, never contents: at parse time a step remembers the paths it touched, a
+// prompt the note it linked. Which project a path belongs to is decided here, at compute time,
+// so changing the project folder setting needs no re-reading of the logs.
+const PROJ_WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const PROJ_LINK_RE     = /<(?:linked_content|editor_selection|editor_cursor)\s+path="([^"]+)"/g;
+const PROJ_PATH_MAX    = 400;    // longer strings are not paths
+const PROJ_CMD_SCAN    = 20_000; // characters of a shell command that are scanned for paths
+const PROJ_CMD_MAX     = 30;     // path candidates kept per command
+const PROJ_CROSS = '\u0001cross';
+const PROJ_NONE  = '\u0001none';
+const PROJ_TU    = '\u0001tu:';  // + the value of tu-project
+const PROJ_GAP_MS = 15 * 60_000; // "time with Claude": gaps longer than this are breaks
+
+// Parse time: the notes a prompt links (Claudian context tags). Vault-relative, XML-escaped.
+function projTurnOf(text) {
+  const linked = [];
+  PROJ_LINK_RE.lastIndex = 0;
+  let m;
+  while ((m = PROJ_LINK_RE.exec(text)) && linked.length < 10) linked.push(projIntern(m[1]));
+  return { linked };
+}
+
+// One copy per distinct path: JSON.parse makes a new string for every line, and the same few
+// thousand paths recur tens of thousands of times (Björn's logs, 17.12.2026: 46,000 paths with
+// 2.6 million characters).
+const _projIntern = new Map();
+function projIntern(s) {
+  const v = _projIntern.get(s);
+  if (v !== undefined) return v;
+  if (_projIntern.size > 50_000) _projIntern.clear();
+  _projIntern.set(s, s);
+  return s;
+}
+const _projPairs = new Map(); // the same for the [kind, path] pairs themselves
+function projPair(kind, p) {
+  const k = kind + p;
+  let v = _projPairs.get(k);
+  if (!v) {
+    if (_projPairs.size > 50_000) _projPairs.clear();
+    v = [kind, projIntern(p)];
+    _projPairs.set(k, v);
+  }
+  return v;
+}
+
+// Parse time: path candidates in a shell command, i.e. quoted strings and bare words with a
+// slash or backslash in them. Nothing else of the command is kept (text, heredoc bodies).
+function projCmdPaths(cmd, out) {
+  const re = /"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'`|;&<>()]+)/g;
+  const s0 = cmd.length > PROJ_CMD_SCAN ? cmd.slice(0, PROJ_CMD_SCAN) : cmd;
+  let m, n = 0;
+  while ((m = re.exec(s0)) && n < PROJ_CMD_MAX) {
+    const s = m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]);
+    if (!s || s.length > PROJ_PATH_MAX || !/[\\/]/.test(s) || /^[a-z][a-z0-9+.-]*:\/\//i.test(s)) continue;
+    out.push(projPair('c', s));
+    n++;
+  }
+}
+
+// Parse time: [kind, path] for every path a step's tool calls name. 'w' write, 'r' read
+// (Read, Glob, Grep and every other tool with a path), 'c' candidate from a shell command.
+function projStepPaths(content) {
+  if (!Array.isArray(content)) return null;
+  let out = null;
+  for (const b of content) {
+    if (!b || b.type !== 'tool_use' || !b.input || typeof b.input !== 'object') continue;
+    const inp = b.input;
+    out = out || [];
+    const kind = PROJ_WRITE_TOOLS.has(b.name) ? 'w' : 'r';
+    for (const k of ['file_path', 'path', 'notebook_path']) {
+      const v = inp[k];
+      if (typeof v === 'string' && v && v.length <= PROJ_PATH_MAX) out.push(projPair(kind, v));
+    }
+    if (typeof inp.command === 'string') projCmdPaths(inp.command, out);
+  }
+  return out && out.length ? out : null;
+}
+
+function projUnescapeXml(s) {
+  return s.replace(/&(amp|lt|gt|quot|apos);/g, (m, k) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[k]);
+}
+
+// cfg for the compute side. base: the vault's absolute path. roots: project folders, vault-
+// relative. kindOf(rel): 'folder' | 'file' | null (gone). tuOf(rel): value of tu-project or null.
+// listOf(root): [[rel, 'folder' | 'file'], ...] for everything below a project folder, only asked
+// for when a node no longer exists (moved folders, see projRelocate).
+function projConfig(base, roots, kindOf, tuOf, listOf) {
+  const b = String(base || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const rs = (roots || []).map(r => String(r || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean);
+  return { base: b, baseLower: b.toLowerCase(), roots: rs, kindOf: kindOf || (() => null), tuOf: tuOf || (() => null),
+           listOf: listOf || null, memo: new Map() };
+}
+
+// Vault-relative form of a path from the logs, or null outside the vault. Relative paths are
+// taken against the working directory of that very line, like the shell did.
+function projRel(p, cwd, cfg, vaultRelative) {
+  if (typeof p !== 'string' || !p || !cfg.base) return null;
+  let s = p.replace(/\\/g, '/');
+  if (vaultRelative) s = cfg.base + '/' + projUnescapeXml(s).replace(/^\/+/, '');
+  else {
+    s = s.replace(/^\/([a-zA-Z])\//, (m, d) => d.toUpperCase() + ':/');      // Git Bash /c/Users/...
+    if (s.startsWith('~')) return null;
+    const abs = /^[a-zA-Z]:\//.test(s) || s.startsWith('/');
+    if (!abs) {
+      const c = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      s = (c && (c.toLowerCase() === cfg.baseLower || c.toLowerCase().startsWith(cfg.baseLower + '/')) ? c : cfg.base) + '/' + s;
+    }
+  }
+  if (!s.toLowerCase().startsWith(cfg.baseLower + '/')) return null;
+  const parts = [];
+  for (const seg of s.slice(cfg.base.length + 1).split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (!parts.length) return null; parts.pop(); } else parts.push(seg);
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
+// Node of one vault-relative path: a folder below a project folder, a loose note directly in it
+// (a node of its own, merged with a folder of the same name), a tu-project group, PROJ_CROSS for
+// the project folder itself, or null (outside every project folder, no signal).
+function projNodeOf(rel, fromCmd, cfg) {
+  if (!rel) return null;
+  const key = (fromCmd ? 'c|' : 'p|') + rel;
+  if (cfg.memo.has(key)) return cfg.memo.get(key);
+  let node = null;
+  const tu = cfg.tuOf(rel);
+  if (tu) node = PROJ_TU + String(tu);
+  else {
+    const low = rel.toLowerCase();
+    const root = cfg.roots.find(r => low === r.toLowerCase() || low.startsWith(r.toLowerCase() + '/'));
+    if (root) {
+      let p = root + rel.slice(root.length);
+      if (p.length === root.length) node = PROJ_CROSS;
+      else {
+        let kind = cfg.kindOf(p);
+        if (fromCmd && !kind) {
+          // A word from a command may run on past the path (arguments, a glob): its longest part
+          // that exists. Nothing below the project folder exists: no signal.
+          let q = p;
+          while (q.length > root.length && !cfg.kindOf(q)) q = q.slice(0, q.lastIndexOf('/'));
+          p = q;
+          kind = q.length > root.length ? cfg.kindOf(q) : null;
+          if (q.length <= root.length) p = null;
+        }
+        if (p) {
+          const last = p.slice(p.lastIndexOf('/') + 1);
+          if (!kind && !/\.[A-Za-z0-9]{1,8}$/.test(last)) kind = 'folder'; // gone, no extension: was a folder
+          if (kind === 'folder') node = p;
+          else {
+            const dir = p.slice(0, p.lastIndexOf('/'));
+            node = dir === root ? root + '/' + last.replace(/\.[^.]+$/, '') : dir;
+          }
+        }
+      }
+    }
+  }
+  // 2.7 (Björn, 17.12.2026: "Zusammenführen gerne in 2.7"): a node that no longer exists moves to
+  // the one place in the project folders with the same name, see projRelocate(). Always "estimated".
+  let moved = false;
+  if (node && node.charCodeAt(0) !== 1 && !projExists(node, cfg)) {
+    const to = projRelocate(node, cfg);
+    if (to) { node = to; moved = true; }
+  }
+  const info = node ? { node, moved } : null;
+  cfg.memo.set(key, info);
+  return info;
+}
+
+function projExists(k, cfg) {
+  return cfg.kindOf(k) === 'folder' || cfg.kindOf(k + '.md') === 'file';
+}
+
+// Names of all folders (and notes) below the project folders, built once per computation.
+// notes: a note's name -> the node it belongs to today (its folder, or itself if loose).
+function projNameIndex(cfg) {
+  if (cfg.names) return cfg.names;
+  const folders = new Map(), notes = new Map();
+  const add = (m, name, node) => { const k = name.normalize('NFC'); let s = m.get(k); if (!s) m.set(k, s = new Set()); s.add(node); };
+  for (const root of cfg.roots) {
+    for (const [rel, kind] of (cfg.listOf ? cfg.listOf(root) : [])) {
+      if (!rel.startsWith(root + '/')) continue;
+      const last = rel.slice(rel.lastIndexOf('/') + 1);
+      if (kind === 'folder') add(folders, last, rel);
+      else if (/\.md$/i.test(last)) {
+        const dir = rel.slice(0, rel.lastIndexOf('/')), base = last.slice(0, -3);
+        add(notes, base, dir === root ? root + '/' + base : dir);
+      }
+    }
+  }
+  return (cfg.names = { folders, notes });
+}
+
+// Where a node that no longer exists lives today. The first missing folder on its path is looked
+// up by name below the project folders. Exactly one hit: the node moves there, the rest of its path
+// is appended (a deeper part may still be gone, then it stays gone under the right parent). A node
+// directly in the project folder (a loose note or a top-level folder) may also find a note of the
+// same name, which counts to its folder. No hit or several (e.g. "Archive"): null, it stays gone.
+function projRelocate(node, cfg) {
+  let cur = node, moved = false;
+  for (let round = 0; round < 3; round++) {
+    const root = cfg.roots.find(r => cur.startsWith(r + '/'));
+    if (!root) break;
+    const segs = cur.slice(root.length + 1).split('/');
+    let base = root, i = 0;
+    while (i < segs.length && cfg.kindOf(base + '/' + segs[i]) === 'folder') { base += '/' + segs[i]; i++; }
+    if (i >= segs.length || (i === segs.length - 1 && cfg.kindOf(cur + '.md') === 'file')) break; // exists
+    const idx = projNameIndex(cfg);
+    const name = segs[i].normalize('NFC');
+    const cand = new Set(idx.folders.get(name) || []);
+    if (base === root && i === segs.length - 1) for (const n of idx.notes.get(name) || []) cand.add(n);
+    cand.delete(base + '/' + segs[i]);
+    if (cand.size !== 1) break;
+    const rest = segs.slice(i + 1);
+    const to = [...cand][0] + (rest.length ? '/' + rest.join('/') : '');
+    if (to === cur) break;
+    cur = to; moved = true;
+  }
+  return moved ? cur : null;
+}
+
+// Deepest node a set of nodes shares, or PROJ_CROSS if they do not share one below a project
+// folder (two projects, two project folders, a tu-project group mixed with anything else).
+function projJoin(nodes) {
+  if (nodes.length === 1) return nodes[0];
+  if (nodes.some(n => n.charCodeAt(0) === 1)) return PROJ_CROSS;
+  let segs = nodes[0].split('/');
+  for (let i = 1; i < nodes.length; i++) {
+    const o = nodes[i].split('/');
+    let k = 0;
+    while (k < segs.length && k < o.length && segs[k] === o[k]) k++;
+    segs = segs.slice(0, k);
+  }
+  return segs.join('/');
+}
+
+// Node of a path as the logs wrote it, remembered per path (and per working directory, which
+// only matters for relative paths). The same few hundred paths recur in thousands of steps.
+function projPathNode(p, cwd, fromCmd, cfg) {
+  const abs = /^(?:[a-zA-Z]:)?[\\/]/.test(p);
+  const key = (fromCmd ? 'C' : 'P') + (abs ? '' : String(cwd || '')) + '\u0000' + p;
+  let n = cfg.memo.get(key);
+  if (n === undefined) {
+    n = projNodeOf(projRel(p, cwd, cfg, false), fromCmd, cfg);
+    cfg.memo.set(key, n);
+  }
+  return n;
+}
+
+// Rule 1 and 2 for one step. null = the step names no path inside a project folder. A path that
+// only found its node by name (moved folder) makes the step "estimated", even when written.
+function projStepNode(paths, cwd, cfg) {
+  for (const cat of ['w', 'r', 'c']) {
+    const set = new Set();
+    let moved = false;
+    for (const [k, p] of paths) {
+      if (k !== cat) continue;
+      const n = projPathNode(p, cwd, cat === 'c', cfg);
+      if (n) { set.add(n.node); if (n.moved) moved = true; }
+    }
+    if (!set.size) continue;
+    let node = projJoin([...set]);
+    if (node !== PROJ_CROSS && node.charCodeAt(0) !== 1 && !cfg.roots.some(r => node.startsWith(r + '/'))) node = PROJ_CROSS;
+    return { node, sure: cat === 'w' && !moved, how: 'step', moved };
+  }
+  return null;
+}
+
+// Rules 1 to 5 for all entries. Returns Map entry -> { node, sure, how, moved }.
+function assignProjects(entries, cfg) {
+  const turns = new Map();
+  for (const e of entries) {
+    const t = e.turn || null;
+    let g = turns.get(t);
+    if (!g) turns.set(t, g = []);
+    g.push(e);
+  }
+  const res = new Map();
+  const sessDirect = new Map(); // sessionId -> Map node -> counted tokens (rule 1 and linked)
+  const later = [];
+  for (const [t, list] of turns) {
+    list.sort((a, b) => a.timestamp - b.timestamp);
+    let linked = null;
+    if (t && t.linked) for (const l of t.linked) {
+      const n = projNodeOf(projRel(l, '', cfg, true), false, cfg);
+      if (n) { linked = n; break; }   // { node, moved }
+    }
+    const own = list.map(e => e.paths ? projStepNode(e.paths, e.cwd, cfg) : null);
+    const first = own.find(x => x);
+    if (!first && !linked) { later.push(list); continue; }
+    let last = null;
+    for (let i = 0; i < list.length; i++) {
+      let a = own[i];
+      if (a) last = a;
+      else if (last) a = { node: last.node, sure: last.sure, how: 'inherit', moved: last.moved };
+      else if (linked) a = { node: linked.node, sure: !linked.moved, how: 'linked', moved: linked.moved };
+      else a = { node: first.node, sure: false, how: 'ahead', moved: first.moved };
+      res.set(list[i], a);
+      if ((a.how === 'step' || a.how === 'linked') && a.node !== PROJ_CROSS) {
+        const sid = list[i].sessionId || '';
+        let m = sessDirect.get(sid);
+        if (!m) sessDirect.set(sid, m = new Map());
+        m.set(a.node, (m.get(a.node) || 0) + billedEntry(list[i]));
+      }
+    }
+  }
+  for (const list of later) {
+    const m = sessDirect.get(list[0].sessionId || '');
+    let main = null, best = -1;
+    if (m) for (const [n, v] of m) if (v > best) { best = v; main = n; }
+    for (const e of list) res.set(e, main ? { node: main, sure: false, how: 'session', moved: false } : { node: PROJ_NONE, sure: false, how: 'none', moved: false });
+  }
+  return res;
+}
+
+function projAggNew() {
+  return { input: 0, output: 0, cacheCreate: 0, cacheRead: 0, billed: 0, reqs: 0, sure: 0, moved: 0, timeMs: 0,
+           sessions: new Set(), days: new Set(), first: null, last: null };
+}
+function projAggAdd(a, e, sure, gap, moved) {
+  const u = e.usage;
+  a.input += u.input_tokens || 0; a.output += u.output_tokens || 0;
+  a.cacheCreate += u.cache_creation_input_tokens || 0; a.cacheRead += u.cache_read_input_tokens || 0;
+  const b = billedEntry(e);
+  a.billed += b; a.reqs++; if (sure) a.sure += b; if (moved) a.moved += b; a.timeMs += gap;
+  a.sessions.add(e.sessionId || ''); a.days.add(entryDay(e));
+  if (a.first === null || e.timestamp < a.first) a.first = e.timestamp;
+  if (a.last === null || e.timestamp > a.last) a.last = e.timestamp;
+}
+function projAggMerge(a, o) {
+  for (const k of ['input', 'output', 'cacheCreate', 'cacheRead', 'billed', 'reqs', 'sure', 'moved', 'timeMs']) a[k] += o[k];
+  for (const s of o.sessions) a.sessions.add(s);
+  for (const d of o.days) a.days.add(d);
+  if (o.first !== null && (a.first === null || o.first < a.first)) a.first = o.first;
+  if (o.last !== null && (a.last === null || o.last > a.last)) a.last = o.last;
+}
+function projAggOut(a) {
+  return { input: a.input, output: a.output, cacheCreate: a.cacheCreate, cacheRead: a.cacheRead, billed: a.billed,
+           reqs: a.reqs, sure: a.sure, moved: a.moved, timeMs: a.timeMs, sessions: a.sessions.size, days: a.days.size,
+           first: a.first, last: a.last };
+}
+
+// The tree. Every node has "own" (steps assigned to exactly this node) and "total" (own plus
+// everything below it). Tokens and time add up the tree, sessions and active days do not (one
+// session in two subfolders counts once above), they are counted as distinct sets.
+// "Time with Claude" is an estimate: per session, the gap to the previous response, if under
+// 15 minutes, goes to the node of the later response.
+function buildProjectTree(entries, cfg) {
+  const assign = assignProjects(entries, cfg);
+  const own = new Map();
+  const bySess = new Map();
+  for (const e of entries) {
+    const sid = e.sessionId || '';
+    let l = bySess.get(sid);
+    if (!l) bySess.set(sid, l = []);
+    l.push(e);
+  }
+  const how = { step: 0, linked: 0, inherit: 0, ahead: 0, session: 0, none: 0 };
+  const perDayAgg = new Map(); // local day -> node -> own figures of that day (phase 4, archive)
+  for (const list of bySess.values()) {
+    list.sort((a, b) => a.timestamp - b.timestamp);
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      const a = assign.get(e) || { node: PROJ_NONE, sure: false, how: 'none', moved: false };
+      const gap = i > 0 ? e.timestamp - list[i - 1].timestamp : 0;
+      const g = gap > 0 && gap < PROJ_GAP_MS ? gap : 0;
+      let agg = own.get(a.node);
+      if (!agg) own.set(a.node, agg = projAggNew());
+      projAggAdd(agg, e, a.sure, g, a.moved);
+      // The gap goes to the day of the later response, like it goes to its node.
+      const d = entryDay(e);
+      let dm = perDayAgg.get(d);
+      if (!dm) perDayAgg.set(d, dm = new Map());
+      let da = dm.get(a.node);
+      if (!da) dm.set(a.node, da = projAggNew());
+      projAggAdd(da, e, a.sure, g, a.moved);
+      how[a.how] = (how[a.how] || 0) + billedEntry(e);
+    }
+  }
+  // Totals: every folder node adds into each folder above it, up to its project folder.
+  const total = new Map();
+  const tot = (k) => { let t = total.get(k); if (!t) total.set(k, t = projAggNew()); return t; };
+  for (const [k, a] of own) {
+    projAggMerge(tot(k), a);
+    if (k.charCodeAt(0) === 1) continue;
+    const root = cfg.roots.find(r => k.startsWith(r + '/'));
+    if (!root) continue;
+    let p = k;
+    while (p.length > root.length) { p = p.slice(0, p.lastIndexOf('/')); projAggMerge(tot(p), a); }
+  }
+  const nodes = [];
+  for (const [k, t] of total) {
+    const special = k.charCodeAt(0) === 1;
+    const root = special ? null : cfg.roots.find(r => k === r || k.startsWith(r + '/'));
+    const kind = special ? (k === PROJ_CROSS ? 'cross' : k === PROJ_NONE ? 'none' : 'tu')
+      : (k === root ? 'root' : (cfg.kindOf(k) === 'folder' ? 'folder' : (cfg.kindOf(k + '.md') === 'file' ? 'note' : 'gone')));
+    nodes.push({
+      key: k, kind,
+      label: kind === 'tu' ? k.slice(PROJ_TU.length) : (special ? '' : k.slice(k.lastIndexOf('/') + 1)),
+      parent: special || k === root ? null : k.slice(0, k.lastIndexOf('/')),
+      depth: special || k === root ? 0 : k.slice(root.length + 1).split('/').length,
+      own: projAggOut(own.get(k) || projAggNew()),
+      total: projAggOut(t),
+    });
+  }
+  nodes.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  // `assign` stays with the tree for the Projects tab (sessions, notes per project, phase 5).
+  // Per local day, the rows the archive keeps (phase 4): own figures only, the totals are summed up
+  // again when shown. Every node here also is in `nodes`, so its kind is known.
+  const kindOf = new Map(nodes.map(n => [n.key, n.kind]));
+  const perDay = new Map();
+  for (const [d, dm] of perDayAgg) {
+    const rows = [];
+    for (const [k, a] of dm) rows.push(projArchiveRow(k, kindOf.get(k) || 'gone', a));
+    rows.sort((x, y) => (x.kind + '\u0000' + x.node) < (y.kind + '\u0000' + y.node) ? -1 : 1);
+    perDay.set(d, rows);
+  }
+  return { nodes, how, roots: cfg.roots.slice(), perDay, assign };
+}
+
+// ── Project archive (2.7, phase 4) ────────────────────────────────
+// Every archive day gets the own figures of each project node, so the project tree outlives
+// Claude Code's log retention. Björn, 16.12.2026: folder paths with their own tokens, sums are
+// computed when shown, no note paths. A loose note directly in a project folder is a project of
+// its own and is written as "<project folder>/<its name>", without ".md", like any other node.
+// The rows sit under the ID of the device that wrote them (Björn's case: PC and Surface writing
+// the same vault through OneDrive), so neither overwrites the other's part and both can be
+// combined later (GitHub issue #4). Frontmatter, one JSON line per node (valid YAML flow syntax):
+//   byProject:
+//     "<device id>":
+//       v: 1                      version of this block
+//       calls: 512                responses of this device that day, the sum over all rows
+//       roots: ["02 Projects"]    project folders at the time of writing
+//       nodes:
+//         - {"node":"02 Projects/Website","kind":"folder","input":..,"output":..,...}
+// kind: folder, note (loose note), gone (no longer in the vault), tu (tu-project group, node is
+// its name), cross (cross-project, node ""), none (unassigned, node "").
+const PROJ_ARCHIVE_VERSION = 1;
+const PROJ_ARCHIVE_TODAY_MS = 10 * 60_000; // today's rows are recomputed at most this often
+
+function projArchiveRow(key, kind, a) {
+  const special = key.charCodeAt(0) === 1;
+  return {
+    node: kind === 'tu' ? key.slice(PROJ_TU.length) : (special ? '' : key), kind,
+    input: a.input, output: a.output, cacheCreate: a.cacheCreate, cacheRead: a.cacheRead,
+    calls: a.reqs, sure: a.sure, moved: a.moved, timeMs: a.timeMs, sessions: a.sessions.size,
+  };
+}
+
+// Lines of one device's block, indented to sit below "byProject:".
+function projArchiveLines(deviceId, roots, calls, rows) {
+  const out = [
+    `  "${String(deviceId).replace(/"/g, '\\"')}":`,
+    `    v: ${PROJ_ARCHIVE_VERSION}`,
+    `    calls: ${calls}`,
+    `    roots: ${JSON.stringify(roots || [])}`,
+    '    nodes:',
+  ];
+  for (const r of rows) out.push(`      - ${JSON.stringify(r)}`);
+  return out;
+}
+
+// The byProject section of an archive file, split into this device's block and everything else,
+// which is kept line for line (other devices, or anything a later version wrote). own: { v, calls,
+// roots } or null. Reads the text itself, so it never depends on the metadata cache being current.
+function projArchiveSection(text, deviceId) {
+  const lines = String(text || '').split('\n');
+  const res = { own: null, ownLines: [], others: [] };
+  if (lines[0] !== '---' && lines[0] !== '---\r') return res;
+  let end = -1;
+  for (let i = 1; i < lines.length; i++) if (/^---\r?$/.test(lines[i])) { end = i; break; }
+  if (end < 0) return res;
+  let i = lines.findIndex((l, k) => k > 0 && k < end && /^byProject:[ \t]*\r?$/.test(l));
+  if (i < 0) return res;
+  let cur = null;
+  for (i++; i < end && /^[ \t]/.test(lines[i]); i++) {
+    const l = lines[i].replace(/\r$/, '');
+    const m = /^  (?:"((?:[^"\\]|\\.)*)"|([^\s:"][^:]*)):(.*)$/.exec(l);
+    if (m) {
+      const id = m[1] !== undefined ? m[1].replace(/\\"/g, '"') : m[2];
+      cur = id === deviceId && m[3].trim() === '' ? 'own' : 'other';
+    }
+    (cur === 'own' ? res.ownLines : res.others).push(l);
+  }
+  if (res.ownLines.length) {
+    const own = { v: 0, calls: 0, roots: [] };
+    for (const l of res.ownLines) {
+      let m;
+      if ((m = /^    v:[ \t]*(\d+)/.exec(l))) own.v = Number(m[1]);
+      else if ((m = /^    calls:[ \t]*(\d+)/.exec(l))) own.calls = Number(m[1]);
+      else if ((m = /^    roots:[ \t]*(.+)$/.exec(l))) { try { own.roots = JSON.parse(m[1]); } catch (e) { own.roots = null; } }
+    }
+    res.own = own;
+  }
+  return res;
+}
+
+// Replaces the byProject section of an archive file by `section` (lines without the header; empty
+// removes it). It goes at the end of the frontmatter. A file without frontmatter stays as it is.
+function projArchiveSplice(text, section) {
+  const lines = String(text || '').split('\n');
+  if (!/^---\r?$/.test(lines[0] || '')) return text;
+  let end = -1;
+  for (let i = 1; i < lines.length; i++) if (/^---\r?$/.test(lines[i])) { end = i; break; }
+  if (end < 0) return text;
+  const fm = lines.slice(1, end);
+  const at = fm.findIndex(l => /^byProject:[ \t]*\r?$/.test(l));
+  if (at >= 0) {
+    let j = at + 1;
+    while (j < fm.length && /^[ \t]/.test(fm[j])) j++;
+    fm.splice(at, j - at);
+  }
+  if (section && section.length) fm.push('byProject:', ...section);
+  return [lines[0], ...fm, ...lines.slice(end)].join('\n');
+}
+
+// This device's ID (see DEVICE_ID_PATH), made on first use: 12 random hex characters. null when it
+// can be neither read nor stored; then nothing is written under a device ID in this run, rather
+// than under an ID that would change with every start. 'wx' never overwrites an ID another
+// Obsidian window wrote a moment earlier.
+let _deviceId = null;
+function deviceIdOf() {
+  if (_deviceId) return _deviceId;
+  const read = () => {
+    try {
+      const o = JSON.parse(fs.readFileSync(DEVICE_ID_PATH, 'utf8'));
+      return o && typeof o.id === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(o.id) ? o.id : null;
+    } catch (e) { return null; }
+  };
+  let id = read();
+  if (!id && !fs.existsSync(DEVICE_ID_PATH)) {
+    try {
+      fs.mkdirSync(path.dirname(DEVICE_ID_PATH), { recursive: true });
+      const fresh = require('crypto').randomBytes(6).toString('hex');
+      fs.writeFileSync(DEVICE_ID_PATH, JSON.stringify({ id: fresh, created: new Date().toISOString() }) + '\n', { encoding: 'utf8', flag: 'wx' });
+    } catch (e) { /* another window was faster, or ~/.claude is not writable */ }
+    id = read();
+  }
+  return (_deviceId = id);
+}
+
+// Suggestion for the project folder setting (Björn, 14.12.2026: suggest, do not ask): folders
+// with "project" in their name in one of the five interface languages, shallowest first.
+const PROJ_FOLDER_WORDS = /projekt|project|projet|progett|proyect/i;
+// Only the shallowest level with a hit: a top-level "02 Projects" beats an old copy somewhere in an
+// archive folder (Björn's vault has "06 Archiv/Homepage (... 02-Projekte-Version)").
+function suggestProjectFolders(folderPaths) {
+  const hits = folderPaths.filter(p => p && PROJ_FOLDER_WORDS.test(p.slice(p.lastIndexOf('/') + 1)));
+  if (!hits.length) return [];
+  const depth = (p) => p.split('/').length;
+  const top = Math.min(...hits.map(depth));
+  return hits.filter(p => depth(p) === top).sort((a, b) => a.localeCompare(b)).slice(0, 5);
 }
 
 // ── JSONL Parsing ─────────────────────────────────────────────────
@@ -2372,6 +3446,21 @@ function collectFromProjectsDir(projectsDir, files) {
               if (!sf.endsWith('.jsonl')) continue;
               const sp = path.join(subDir, sf);
               try { const s = fs.statSync(sp); files.push({ path: sp, mtime: s.mtimeMs, size: s.size, sub: true }); } catch(e) {}
+            }
+            // Compaction calls (2.7, observed since 14.12.2026, Björn's go 17.12.2026). Claude Code
+            // 2.1.346 and later write the separate request that summarizes a long conversation into
+            // <session>/subagents/model-calls/*.record, never into the session file. Anthropic's
+            // docs: "To produce the summary, Claude Code sends a separate request", and background
+            // summaries "count toward your usage". The file format itself is not documented, so the
+            // parser takes only lines that look exactly as observed (see parseTextInto) and
+            // counts nothing from a file that changed shape.
+            const mcDir = path.join(subDir, 'model-calls');
+            let mcs = [];
+            try { mcs = fs.readdirSync(mcDir); } catch(e) {}
+            for (const mf of mcs) {
+              if (!mf.endsWith('.record')) continue;
+              const mp = path.join(mcDir, mf);
+              try { const s = fs.statSync(mp); files.push({ path: mp, mtime: s.mtimeMs, size: s.size, sub: true, calls: true }); } catch(e) {}
             }
           } catch(e) {}
         }
@@ -2466,6 +3555,9 @@ function getAllSessionFiles() {
 const _parseCache = new Map(); // path -> { size, mtime, minTs, offset, head, st }
 const HEAD_CHECK_BYTES = 256;
 const WATCH_MIN_GAP_MS = 30_000; // shortest gap between two refreshes caused by the file watcher
+// 2.7 (b1): a refresh from the interval or the watcher recomputes at the latest after this long,
+// even if nothing seems to have changed (safety net, e.g. an archive file synced from another device).
+const REFRESH_SAFETY_MS = 5 * 60_000;
 
 function newParseState() {
   return {
@@ -2482,6 +3574,11 @@ function newParseState() {
     // messages can drift away from it later (e.g. a Bash tool call temporarily cd's into a
     // subfolder), but the session-start cwd stays a stable "which vault/root" anchor.
     rootCwd:         null,
+    // 2.7 project tree: the prompt (turn) the following responses belong to. Lines before the
+    // first prompt of a file (a continued session) share this default turn.
+    turn:            { linked: [] },
+    // 2.7: model of the last model_call request line, for the answer line that follows it.
+    callModel:       null,
   };
 }
 
@@ -2616,6 +3713,25 @@ function parseTextInto(st, text, minTimestamp) {
         if (!rootCwd && obj.cwd) rootCwd = obj.cwd; // fallback if findFirstCwd found nothing
         const sid = obj.sessionId || '';
 
+        // ── user prompts (2.7, project tree): a real prompt opens a new turn and brings the note
+        // it links. Tool results and meta lines are not prompts. Only the linked paths are kept.
+        if (obj.type === 'user') {
+          const c = obj.message && obj.message.content;
+          if (!obj.isMeta && c) {
+            let txt = '', isResult = false;
+            if (typeof c === 'string') txt = c;
+            else if (Array.isArray(c)) {
+              for (const b of c) {
+                if (!b) continue;
+                if (b.type === 'tool_result') { isResult = true; break; }
+                if (b.type === 'text' && typeof b.text === 'string') txt += b.text + '\n';
+              }
+            }
+            if (!isResult && txt.trim()) st.turn = projTurnOf(txt);
+          }
+          continue;
+        }
+
         // ── assistant entries: token usage + synthetic markers
         if (obj.type === 'assistant') {
           const msg = obj.message;
@@ -2675,11 +3791,20 @@ function parseTextInto(st, text, minTimestamp) {
           // output count while it streams). Lines without an id cannot be deduplicated and are
           // kept as before. Verified on 2,474 ids over 14 days: none spans more than one file,
           // so a per-file map is sufficient and no cross-file pass is needed.
+          // 2.7 project tree: the turn and the paths this response touched. Claude Code writes
+          // each tool call of a response on a line of its own, so the paths of all lines of one
+          // response are merged below, whichever line wins the token count.
+          entry.turn = st.turn;
+          const stepPaths = projStepPaths(msg.content);
+          if (stepPaths) entry.paths = stepPaths;
           const dedupKey = msg.id ? msg.id + '|' + (obj.requestId || '') : '';
           if (dedupKey) {
             const prevIdx = seenResponses.get(dedupKey);
             if (prevIdx !== undefined) {
-              if (entry.usage.output_tokens >= entries[prevIdx].usage.output_tokens) entries[prevIdx] = entry;
+              const prev = entries[prevIdx];
+              const merged = prev.paths && entry.paths ? prev.paths.concat(entry.paths) : (prev.paths || entry.paths);
+              if (entry.usage.output_tokens >= prev.usage.output_tokens) { entry.turn = prev.turn; entries[prevIdx] = entry; }
+              if (merged) entries[prevIdx].paths = merged;
               continue;
             }
             seenResponses.set(dedupKey, entries.length);
@@ -2719,6 +3844,46 @@ function parseTextInto(st, text, minTimestamp) {
           continue;
         }
 
+        // ── 2.7: compaction and other side requests (subagents/model-calls/*.record). Two lines
+        // per request: attachment.sent (model, no usage) and attachment.came (requestId, usage).
+        // Only answer lines with a usage object count; anything else in these files is skipped.
+        if (obj.type === 'attachment') {
+          const a = obj.attachment;
+          if (!a || a.type !== 'model_call') continue;
+          if (a.sent && a.sent.model) st.callModel = a.sent.model;
+          const u = a.came && a.came.usage;
+          if (!u || typeof u !== 'object') continue;
+          const ts = new Date(obj.timestamp).getTime();
+          if (!Number.isFinite(ts) || (minTimestamp && ts < minTimestamp)) continue;
+          const usage = {
+            input_tokens:                u.input_tokens                || 0,
+            output_tokens:               u.output_tokens               || 0,
+            cache_creation_input_tokens: u.cache_creation_input_tokens || 0,
+            cache_read_input_tokens:     u.cache_read_input_tokens     || 0,
+            cache_creation_1h: (u.cache_creation && u.cache_creation.ephemeral_1h_input_tokens) || 0,
+            cache_creation_5m: (u.cache_creation && u.cache_creation.ephemeral_5m_input_tokens) || 0,
+          };
+          if (!usage.input_tokens && !usage.output_tokens && !usage.cache_creation_input_tokens && !usage.cache_read_input_tokens) continue;
+          const rid = typeof a.came.requestId === 'string' ? a.came.requestId : '';
+          const entry = {
+            timestamp: ts, model: st.callModel || 'unknown', sessionId: sid,
+            cwd: obj.cwd || '', root: rootCwd || obj.cwd || '', usage,
+            side: typeof a.source === 'string' && a.source ? a.source : 'other', rid,
+          };
+          const dedupKey = rid ? 'call|' + rid : '';
+          if (dedupKey) {
+            const prevIdx = seenResponses.get(dedupKey);
+            if (prevIdx !== undefined) {
+              if (entry.usage.output_tokens >= entries[prevIdx].usage.output_tokens) entries[prevIdx] = entry;
+              continue;
+            }
+            seenResponses.set(dedupKey, entries.length);
+          }
+          entries.push(entry);
+          keys.push(dedupKey);
+          continue;
+        }
+
         // ── ai-title: also collect from main content in case it wasn't in the head block
         if (obj.type === 'ai-title' && obj.aiTitle && obj.sessionId) {
           aiTitles[obj.sessionId] = obj.aiTitle;
@@ -2728,6 +3893,38 @@ function parseTextInto(st, text, minTimestamp) {
     }
   }
   st.rootCwd = rootCwd;
+}
+
+// 2.7: joins the side requests (compactions) to the rest. `all` newest first, `mainRids` holds
+// the requestIds of every ordinary response. A side request whose requestId is already there is
+// dropped, so nothing is ever counted twice should Claude Code one day log it in both places (on
+// 17.12.2026 none of 8 was). Each remaining one takes the turn of the latest ordinary response of
+// its session before it, so the project tree books a compaction to the work it summarized.
+// Returns the list without duplicates; entries are changed in place (turn only).
+function linkSideCalls(all, mainRids) {
+  if (!all.some(e => e.side)) return all;
+  const out = all.filter(e => !(e.side && e.rid && mainRids.has(e.rid)));
+  const lastTurn = new Map();
+  for (let i = out.length - 1; i >= 0; i--) {
+    const e = out[i];
+    if (!e.side) { lastTurn.set(e.sessionId || '', e.turn); continue; }
+    const tn = lastTurn.get(e.sessionId || '');
+    if (tn) e.turn = tn; else delete e.turn;
+  }
+  return out;
+}
+
+// 2.7: compaction figures for Analytics and the report. Counted = input plus output, as everywhere.
+function sideSummary(entries) {
+  const s = { count: 0, counted: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const e of entries || []) {
+    if (!e.side) continue;
+    s.count++;
+    s.counted    += e.usage.input_tokens + e.usage.output_tokens;
+    s.cacheRead  += e.usage.cache_read_input_tokens || 0;
+    s.cacheWrite += e.usage.cache_creation_input_tokens || 0;
+  }
+  return s;
 }
 
 // ── View ──────────────────────────────────────────────────────────
@@ -2790,7 +3987,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     if (this._debounce) return;
     const since = Date.now() - (this._lastRefreshAt || 0);
     const wait  = Math.max(600, WATCH_MIN_GAP_MS - since);
-    this._debounce = setTimeout(() => { this._debounce = null; this.refresh(); }, wait);
+    this._debounce = setTimeout(() => { this._debounce = null; this.refresh({ ifChanged: true }); }, wait);
   }
 
   _teardownWatcher() {
@@ -2798,13 +3995,23 @@ class AnthropicUsageView extends obsidian.ItemView {
     if (this._debounce) { clearTimeout(this._debounce); this._debounce = null; }
   }
 
-  async refresh() {
+  // `opts.ifChanged` (2.7, step 4 phase 1, 15.12.2026): the interval and the file watcher pass it.
+  // If no log file, the feed, the settings and the calendar day changed, and no time boundary
+  // (window end, 6 h after the last response, weekly reset, 5-minute safety net) has passed, the
+  // figures from the last run are still exact, so nothing is recomputed. Everything else (button,
+  // opening the view, settings changes) still recomputes in full.
+  async refresh(opts) {
     this._lastRefreshAt = Date.now();
     if (!this.data) this.render();
     try {
       const now           = Date.now();
       const todayTs       = dayStart(new Date());
-      const day7Ts        = daysAgoTs(7);
+      // 2.7: "7 Days" is today plus six days from midnight, the same seven calendar days as the
+      // chart beside it (Stresstest S-3.7, Auffälligkeit 7). Up to 2.6.1 this was daysAgoTs(7),
+      // i.e. eight calendar days. The week heatmap still needs eight calendar days (its cycle
+      // runs e.g. Sunday 18:00 to Sunday 17:59), so it gets its own, wider slice below.
+      const day7Ts        = daysAgoTs(6);
+      const heatFromTs    = daysAgoTs(7);
       const retentionDays = readCleanupPeriodDays(); // v1.7: respect Claude Code's own cleanupPeriodDays instead of a hardcoded 30
       const day30Ts       = daysAgoTs(retentionDays);
       const win5hTs       = now - 5 * 3_600_000;
@@ -2812,6 +4019,15 @@ class AnthropicUsageView extends obsidian.ItemView {
       // Newest SESSION file, never a subagent file (those are named agent-<id>, see collectFromProjectsDir).
       const curFile = files.find(f => !f.sub);
       const curId   = curFile ? path.basename(curFile.path, '.jsonl') : null;
+
+      syncEntryZone();
+      const fingerprint = this._refreshFingerprint(files, day30Ts, todayTs, retentionDays) + '|' + _entryGen;
+      if (opts && opts.ifChanged && this.data && fingerprint === this._lastFingerprint && now < (this._nextBoundary || 0)) {
+        this.data.updatedAt = new Date(); // checked just now, nothing changed: the figures are current
+        this._skippedRefreshes = (this._skippedRefreshes || 0) + 1;
+        this.render();
+        return;
+      }
 
       let all                 = [];
       let allSynthetic        = [];
@@ -2823,12 +4039,14 @@ class AnthropicUsageView extends obsidian.ItemView {
       // was appended to the others, see "Parse cache". push instead of concat, so 245 files do
       // not copy the growing list 245 times.
       const inWindow = new Set();
+      const mainRids = new Set(); // 2.7: requestIds of ordinary responses, see linkSideCalls()
       const addAll = (dst, src) => { for (const x of src) dst.push(x); };
       for (const f of files) {
         if (f.mtime < day30Ts) break;
         inWindow.add(f.path);
         const parsed    = parseUsageFromFile(f.path, day30Ts, f.size, f.mtime);
         addAll(all, parsed.entries);
+        if (!f.calls && parsed.keys) for (const k of parsed.keys) { if (k) mainRids.add(k.slice(k.indexOf('|') + 1)); }
         addAll(allSynthetic, parsed.synthetic);
         addAll(allCompactions, parsed.compactions);
         addAll(allApiErrors, parsed.apiErrors);
@@ -2837,6 +4055,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       }
       parseCacheKeepOnly(inWindow);
       all.sort((a, b) => b.timestamp - a.timestamp);
+      all = linkSideCalls(all, mainRids);
 
       // Self-calibration (v2.0): derive the weekly reset from the most recent weekly-limit
       // message. Runs before anything week-shaped is computed below, so the corrected moment
@@ -2850,6 +4069,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       this._autoCalibrateWeeklyReset(allRateLimitEvents, rlFeed);
 
       const d7       = all.filter(e => e.timestamp >= day7Ts);
+      const dHeat    = all.filter(e => e.timestamp >= heatFromTs);
       // Anchored, not sliding (fix 02.10.2026, Björn). Anthropic's 5-hour window OPENS with the
       // first message and runs exactly five hours. A new window only starts once that span has
       // fully elapsed — windows5h() below checks `e.timestamp >= cur.end`, i.e. "has the current
@@ -2875,13 +4095,14 @@ class AnthropicUsageView extends obsidian.ItemView {
       const sessionEntries = curId ? all.filter(e => e.sessionId === curId) : [];
 
       // Spike detection — compare today vs personal baseline (active days only). NOTE (09.10.2026):
-      // despite the old "29-day" wording in comments, day30Ts is the retention cut-off
-      // (cleanupPeriodDays, e.g. 120), so the baseline covers ALL stored days. Björn chose to keep
-      // that and fix the labels instead; the help text already said it follows retention.
+      // day30Ts is the retention cut-off (cleanupPeriodDays, e.g. 120), so the baseline covers ALL
+      // stored days before today, not 29. Björn chose to keep that and fix the labels instead; the
+      // help text already said it follows retention. The variable name past29 is historical; the
+      // old "29-day" wording in the comments was corrected in 2.7.
       const todayAgg      = aggregate(all.filter(e => e.timestamp >= todayTs));
       const todayTotal    = todayAgg.billed;
       const past29        = all.filter(e => e.timestamp >= day30Ts && e.timestamp < todayTs);
-      const activeDays    = new Set(past29.map(e => dayStart(new Date(e.timestamp)))).size;
+      const activeDays    = new Set(past29.map(entryDay)).size;
       const past29Total   = past29.reduce((s, e) => s + billedEntry(e), 0);
       const avgDaily      = activeDays > 0 ? past29Total / activeDays : 0;
       // 2.5: the heatmap measures each 2-hour cell against the user's own usual 2-hour block, the
@@ -2889,8 +4110,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       // measured against the estimated 5h limit, which no longer exists.
       const slotSums = new Map();
       for (const e of past29) {
-        const dt = new Date(e.timestamp);
-        const k = dayStart(dt) + Math.floor(dt.getHours() / 2);
+        const k = entryDay(e) + Math.floor(entryHour(e) / 2);
         slotSums.set(k, (slotSums.get(k) || 0) + billedEntry(e));
       }
       const slotVals = [...slotSums.values()].filter(v => v > 0);
@@ -2899,15 +4119,16 @@ class AnthropicUsageView extends obsidian.ItemView {
 
       // Community-requested "outlier" signal (Obsidian Forum, shipped as the Today spike badge
       // in v1.6.0), extended to the 7-Days Overview tile (Björn, 01.09.2026, Nachschärfungsliste
-      // Punkt 6) — same 29-day baseline (avgDaily) reused, not a second baseline concept. Compares
-      // this week's average tokens per active day against that same baseline.
-      const d7ActiveDays  = new Set(d7.map(e => dayStart(new Date(e.timestamp)))).size;
+      // Punkt 6) — same all-stored-days baseline (avgDaily) reused, not a second baseline concept.
+      // Compares the average tokens per active day of the 7 Days period (today plus six days,
+      // since 2.7) against that same baseline.
+      const d7ActiveDays  = new Set(d7.map(entryDay)).size;
       const d7Total       = d7.reduce((s, e) => s + billedEntry(e), 0);
       const d7AvgDaily    = d7ActiveDays > 0 ? d7Total / d7ActiveDays : 0;
       const spikeRatioWeek = (avgDaily > 0 && d7AvgDaily > 0) ? Math.round(d7AvgDaily / avgDaily * 10) / 10 : 0;
 
       // Per-token-type spike ratios (UI relaunch Phase 2 — NextGen sidebar verdict glyphs).
-      // Same 29-day active-day baseline as spikeRatio above, computed independently per token
+      // Same all-stored-days active-day baseline as spikeRatio above, computed independently per token
       // type so each Today stat row (Input/Output/C.Write/C.Read) can carry its own verdict
       // instead of one combined badge for the whole day. Runs unconditionally regardless of
       // sidebarMode — cheap (reuses past29/activeDays already computed above), and keeps
@@ -2966,12 +4187,16 @@ class AnthropicUsageView extends obsidian.ItemView {
           cleared: windowCleared,
         },
         entries7:   d7,
+        // 2.7: the billing-week heatmap keeps its own eight calendar days, see day7Ts above.
+        entriesHeat: dHeat,
         entries30:  all,
         // ── v1.7 analytics data (collected, not yet rendered in the panel) ──────
         // system/compact_boundary: authoritative compaction records.
         // Each entry: { timestamp, sessionId, preTokens, postTokens, durationMs, trigger }
         compactionEvents:  allCompactions,
         compactions7d:     compact7d.length,
+        // 2.7: the compaction requests themselves (tokens), last 7 days, see sideSummary().
+        side7:             sideSummary(d7),
         compactionsToday:  compactToday.length,
         // assistant/<synthetic>: CC-internal marker written after each compaction.
         // Correlated with compactionEvents but less informative; kept for reference.
@@ -3049,12 +4274,277 @@ class AnthropicUsageView extends obsidian.ItemView {
         ? Math.round(this.data.day30.billed / this.data.day30ActiveDays)
         : 0;
 
+      // 2.7 (b1): remember what this run was based on and the next moment the figures change by
+      // time alone, even without a new line in any log.
+      this._lastFingerprint = fingerprint;
+      const tomorrow = new Date(todayTs); tomorrow.setDate(tomorrow.getDate() + 1);
+      const bounds = [now + REFRESH_SAFETY_MS, tomorrow.getTime(), nextWeekReset(now)];
+      if (curWin) bounds.push(curWin.end);
+      if (all[0]) bounds.push(all[0].timestamp + 6 * 3_600_000);
+      this._nextBoundary = Math.min(...bounds.filter(x => typeof x === 'number' && x > now));
+
       if (curFile && curFile.path !== this._watchedFile) this._setupWatcher();
       this._archiveDays(); // fire-and-forget — never blocks the render path; backfills + updates today
     } catch(err) {
       console.error('AnthropicUsage refresh error:', err);
     }
     this.render();
+  }
+
+  // 2.7 project tree, computed on demand only (dashboard, CSV, archive), never in refresh(): the
+  // sidebar shows no projects, and the tree costs about 65 ms on 20,000 responses (17.12.2026).
+  // Reused until the next refresh with new figures, or until the vault's folders change.
+  _projectTree() {
+    const d = this.data;
+    const roots = (this.plugin.settings.projectFolders || []).filter(Boolean);
+    if (!d || !d.entries30 || !roots.length) return null;
+    const sig = (this._lastFingerprint || '') + '|' + roots.join('|') + '|' + (this.plugin._vaultGen || 0);
+    if (this._projTreeCache && this._projTreeCache.sig === sig && this._projTreeCache.entries === d.entries30) return this._projTreeCache.tree;
+    const app = this.plugin.app;
+    const kindOf = (rel) => {
+      const f = app.vault.getAbstractFileByPath(rel);
+      return !f ? null : (Array.isArray(f.children) ? 'folder' : 'file');
+    };
+    const tuOf = (rel) => {
+      const f = app.vault.getAbstractFileByPath(rel);
+      if (!f || Array.isArray(f.children)) return null;
+      const fm = app.metadataCache.getFileCache(f)?.frontmatter;
+      const v = fm && fm['tu-project'];
+      return (typeof v === 'string' && v.trim()) ? v.trim() : null;
+    };
+    const listOf = (root) => app.vault.getAllLoadedFiles()
+      .filter(f => f.path && f.path.startsWith(root + '/'))
+      .map(f => [f.path, Array.isArray(f.children) ? 'folder' : 'file']);
+    const cfg = projConfig(app.vault.adapter.basePath, roots, kindOf, tuOf, listOf);
+    const tree = buildProjectTree(d.entries30, cfg);
+    tree.cfg = cfg; // the Projects tab places archived rows with the same lookups (moved folders)
+    this._projTreeCache = { sig, entries: d.entries30, tree };
+    return tree;
+  }
+
+  // The note that stands for a project (2.7, Björn 17.12.2026: "Weg 1 plus 2"): a note named like
+  // its folder inside it (folder note), or any note directly in the folder with `type: project`.
+  // A loose note in the project folder stands for itself. Its `status` is shown as it is written;
+  // nothing is guessed from other notes in the folder. null: no such note.
+  _projectNote(key) {
+    const app = this.plugin.app;
+    const fmOf = (f) => (f && !Array.isArray(f.children) ? (app.metadataCache.getFileCache(f)?.frontmatter || null) : null);
+    const pick = (f, fm) => ({ note: f.path, status: fm && typeof fm.status === 'string' && fm.status.trim() ? fm.status.trim() : null });
+    const name = key.slice(key.lastIndexOf('/') + 1);
+    const loose = app.vault.getAbstractFileByPath(key + '.md');
+    if (loose && !Array.isArray(loose.children)) return pick(loose, fmOf(loose));
+    const folder = app.vault.getAbstractFileByPath(key);
+    if (!folder || !Array.isArray(folder.children)) return null;
+    const same = app.vault.getAbstractFileByPath(key + '/' + name + '.md');
+    if (same && !Array.isArray(same.children)) return pick(same, fmOf(same));
+    const typed = folder.children
+      .filter(f => f && !Array.isArray(f.children) && /\.md$/i.test(f.path || ''))
+      .map(f => [f, fmOf(f)])
+      .filter(([, fm]) => fm && String(fm.type || '').trim().toLowerCase() === 'project')
+      .sort((a, b) => a[0].path.localeCompare(b[0].path));
+    return typed.length ? pick(typed[0][0], typed[0][1]) : null;
+  }
+
+  // Projects tab of the Dashboard (2.7, phase 5, mockup approved by Björn 17.12.2026). Per node of
+  // the tree: own and total figures for 7 days, 30 days and everything, each as
+  // [tokens, timeSec, responses, sureTokens, mergedTokens, sessions, days, first, last].
+  // Tokens are the plugin's counted tokens (billedEntry), like everywhere in the Dashboard.
+  // Every period also takes this device's project rows from archived days before the logs (phase 4);
+  // sessions there are not known as ids and stay out (the tab says so). Per project of the top
+  // level and the rows outside the tree: a profile with days, latest sessions, models and the
+  // notes Claude wrote most (from the logs only, never stored). Without a project folder: only
+  // the suggestion.
+  // A fault in the new tab must never cost the whole Dashboard: then the tab says so and the rest works.
+  _projectsPayloadSafe() {
+    try { return this._projectsPayload(); }
+    catch (e) { console.error('Token Usage: Projects tab', e); return { roots: [], suggestion: [], failed: true }; }
+  }
+
+  _projectsPayload() {
+    const roots = (this.plugin.settings.projectFolders || []).filter(Boolean);
+    if (!roots.length) {
+      const folders = this.plugin.app.vault.getAllLoadedFiles().filter(f => Array.isArray(f.children) && f.path && f.path !== '/').map(f => f.path);
+      return { roots: [], suggestion: suggestProjectFolders(folders) };
+    }
+    const tree = this._projectTree();
+    if (!tree) return { roots, suggestion: [] };
+    const cfg = tree.cfg;
+    const d = this.data || {};
+    const entries = d.entries30 || [];
+    const todayTs = dayStart(new Date());
+    let firstTs = Infinity;
+    for (const e of entries) if (e.timestamp < firstTs) firstTs = e.timestamp;
+    // Archived days count up to the first day the logs still have (that day itself comes from the logs).
+    const liveFloorTs = isFinite(firstTs) ? dayStart(new Date(firstTs)) : dayStart(new Date(todayTs + 30 * 3600_000));
+    const PER = { d7: daysAgoTs(6), d30: daysAgoTs(29), all: -Infinity };
+    const special = (k) => k.charCodeAt(0) === 1;
+    const rootOf = (k) => cfg.roots.find(r => k === r || k.startsWith(r + '/'));
+    const ancestors = (k) => {
+      const out = [k];
+      if (special(k)) return out;
+      const r = rootOf(k);
+      if (!r) return out;
+      let p = k;
+      while (p.length > r.length) { p = p.slice(0, p.lastIndexOf('/')); out.push(p); }
+      return out;
+    };
+    const top = (k) => { if (special(k)) return k; const r = rootOf(k); return r && k !== r ? r + '/' + k.slice(r.length + 1).split('/')[0] : k; };
+    const leer = () => ({ tok: 0, time: 0, calls: 0, sure: 0, moved: 0, sess: new Set(), days: new Set(), first: null, last: null });
+    const nodes = new Map();
+    const node = (k) => {
+      let n = nodes.get(k);
+      if (!n) nodes.set(k, n = { per: { d7: [leer(), leer()], d30: [leer(), leer()], all: [leer(), leer()] } });
+      return n;
+    };
+    const add = (a, tok, gap, sure, moved, sid, day, ts) => {
+      a.tok += tok; a.time += gap; a.calls++; if (sure) a.sure += tok; if (moved) a.moved += tok;
+      if (sid !== null) a.sess.add(sid);
+      a.days.add(day);
+      if (a.first === null || ts < a.first) a.first = ts;
+      if (a.last === null || ts > a.last) a.last = ts;
+    };
+    // Per local day and node the own figures, so the Dashboard can sum any range itself ("Custom",
+    // Björn 17.12.2026: "soll noch in die 2.7"). Sessions as small numbers, never their ids.
+    const perDay = new Map(), sessIdx = new Map();
+    const dayRow = (d, k) => {
+      let m = perDay.get(d);
+      if (!m) perDay.set(d, m = new Map());
+      let r = m.get(k);
+      if (!r) m.set(k, r = { tok: 0, ms: 0, calls: 0, sure: 0, moved: 0, sess: new Set() });
+      return r;
+    };
+    const prof = new Map();
+    const profOf = (k) => {
+      let p = prof.get(k);
+      if (!p) prof.set(k, p = { days: new Map(), sess: new Map(), notes: new Map(), models: new Map() });
+      return p;
+    };
+
+    // Live: every response, the gap to the previous one of its session (under 15 minutes) as time.
+    const bySess = new Map();
+    for (const e of entries) { const s = e.sessionId || ''; let l = bySess.get(s); if (!l) bySess.set(s, l = []); l.push(e); }
+    for (const [sid, list] of bySess) {
+      list.sort((a, b) => a.timestamp - b.timestamp);
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        const a = tree.assign.get(e) || { node: PROJ_NONE, sure: false, moved: false };
+        const g0 = i > 0 ? e.timestamp - list[i - 1].timestamp : 0;
+        const gap = g0 > 0 && g0 < PROJ_GAP_MS ? g0 : 0;
+        const tok = billedEntry(e), day = entryDay(e);
+        for (const [p, from] of Object.entries(PER)) {
+          if (e.timestamp < from) continue;
+          const n = node(a.node).per[p];
+          add(n[0], tok, gap, a.sure, a.moved, sid, day, e.timestamp);
+          for (const k of ancestors(a.node)) add(node(k).per[p][1], tok, gap, a.sure, a.moved, sid, day, e.timestamp);
+        }
+        const dr = dayRow(day, a.node);
+        dr.tok += tok; dr.ms += gap; dr.calls++; if (a.sure) dr.sure += tok; if (a.moved) dr.moved += tok;
+        if (!sessIdx.has(sid)) sessIdx.set(sid, sessIdx.size);
+        dr.sess.add(sessIdx.get(sid));
+        const pr = profOf(top(a.node));
+        const dv = pr.days.get(day) || [0, 0]; dv[0] += tok; dv[1] += gap; pr.days.set(day, dv);
+        const se = pr.sess.get(sid) || { start: e.timestamp, end: e.timestamp, tok: 0, time: 0, calls: 0 };
+        se.start = Math.min(se.start, e.timestamp); se.end = Math.max(se.end, e.timestamp); se.tok += tok; se.time += gap; se.calls++;
+        pr.sess.set(sid, se);
+        const fam = modelFamily(e.model);
+        pr.models.set(fam, (pr.models.get(fam) || 0) + tok);
+        // Notes Claude wrote in this project, by path today (shown in the profile, never stored).
+        const tk = top(a.node);
+        if (!special(tk)) for (const [kind, p] of (e.paths || [])) {
+          if (kind !== 'w') continue;
+          const rel = projRel(p, e.cwd, cfg, false);
+          if (rel && rel.startsWith(tk + '/')) pr.notes.set(rel, (pr.notes.get(rel) || 0) + 1);
+        }
+      }
+    }
+
+    // Archive: this device's rows of days before the logs. Their paths are placed like live ones
+    // (a folder moved since then is found again by its name, see projRelocate()).
+    // The oldest live day can be cut short by Claude Code's clean-up; archive days start before it.
+    const device = deviceIdOf();
+    let archFrom = null;
+    const num = (v) => { v = Number(v); return isFinite(v) && v > 0 ? v : 0; };
+    if (device) {
+      for (const day of this._readArchiveProjects(liveFloorTs)) {
+        const b = day.devices[device];
+        if (!b) continue;
+        archFrom = archFrom === null ? day.ts : Math.min(archFrom, day.ts);
+        for (const r of b.nodes) {
+          let k = r.kind === 'cross' ? PROJ_CROSS : r.kind === 'none' ? PROJ_NONE : r.kind === 'tu' ? PROJ_TU + String(r.node || '') : String(r.node || '');
+          if (r.kind === 'tu' && k === PROJ_TU) continue;
+          if (!k) continue;
+          const tok = Math.round(num(r.input) + num(r.output) + num(r.cacheCreate) * W_CACHE_WRITE + num(r.cacheRead) * W_CACHE_READ);
+          let sure = Math.min(tok, num(r.sure)), mv = Math.min(tok, num(r.moved));
+          if (!special(k)) {
+            if (!rootOf(k)) continue; // written for a project folder that is not set any more
+            if (!projExists(k, cfg)) { const to = projRelocate(k, cfg); if (to) { k = to; sure = 0; mv = tok; } }
+          }
+          const time = num(r.timeMs), calls = num(r.calls);
+          const touch = (a) => {
+            a.tok += tok; a.time += time; a.calls += calls; a.sure += sure; a.moved += mv; a.days.add(day.ts);
+            if (a.first === null || day.ts < a.first) a.first = day.ts;
+            if (a.last === null || day.ts > a.last) a.last = day.ts;
+          };
+          // Every period that reaches back to this day counts it, not only "All": with a short
+          // retention in Claude Code (say 7 days) "30 days" needs the archive too (found 17.12.2026
+          // by the check for "Custom", which already did it right).
+          for (const [p, from] of Object.entries(PER)) {
+            if (day.ts < from) continue;
+            touch(node(k).per[p][0]);
+            for (const a of ancestors(k)) touch(node(a).per[p][1]);
+          }
+          const dr = dayRow(day.ts, k);
+          dr.tok += tok; dr.ms += time; dr.calls += calls; dr.sure += sure; dr.moved += mv;
+          const pr = profOf(top(k));
+          const dv = pr.days.get(day.ts) || [0, 0]; dv[0] += tok; dv[1] += time; pr.days.set(day.ts, dv);
+        }
+      }
+    }
+
+    const kindOfNode = (k) => {
+      if (special(k)) return k === PROJ_CROSS ? 'cross' : k === PROJ_NONE ? 'none' : 'tu';
+      if (cfg.roots.includes(k)) return 'root';
+      return cfg.kindOf(k) === 'folder' ? 'folder' : cfg.kindOf(k + '.md') === 'file' ? 'note' : 'gone';
+    };
+    const pack = (a) => [a.tok, Math.round(a.time / 1000), a.calls, a.sure, a.moved, a.sess.size, a.days.size, a.first, a.last];
+    const keyOut = (k) => k === PROJ_CROSS ? '#cross' : k === PROJ_NONE ? '#none' : special(k) ? '#tu:' + k.slice(PROJ_TU.length) : k;
+    const out = [];
+    for (const [k, n] of nodes) {
+      const o = { k: keyOut(k), kind: kindOfNode(k), p: {} };
+      for (const p of Object.keys(PER)) o.p[p] = { o: pack(n.per[p][0]), t: pack(n.per[p][1]) };
+      if (special(k) || top(k) === k) {
+        const pr = prof.get(k);
+        if (pr) {
+          o.days = [...pr.days].sort((a, b) => a[0] - b[0]).map(([dd, v]) => [dd, v[0], Math.round(v[1] / 1000)]);
+          o.sess = [...pr.sess.values()].sort((a, b) => b.start - a.start).slice(0, 12).map(x => [x.start, x.end, x.tok, Math.round(x.time / 1000), x.calls]);
+          o.sessN = pr.sess.size;
+          o.notes = special(k) ? [] : [...pr.notes].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 8).map(([p, c]) => [p.slice(k.length + 1), c]);
+          o.models = [...pr.models].sort((a, b) => b[1] - a[1]);
+        }
+        if (!special(k) && !cfg.roots.includes(k)) { const st = this._projectNote(k); if (st) o.st = st; }
+      }
+      out.push(o);
+    }
+    const liveFrom = isFinite(firstTs) ? liveFloorTs : null;
+    // daily: [day, [[node index, tokens, ms, responses, sure, merged, [session numbers]], ...]]
+    const idx = new Map([...nodes.keys()].map((k, i) => [k, i]));
+    const daily = [...perDay].sort((a, b) => a[0] - b[0])
+      .map(([d, m]) => [d, [...m].map(([k, r]) => [idx.get(k), r.tok, r.ms, r.calls, r.sure, r.moved, [...r.sess]])]);
+    return {
+      roots: cfg.roots.slice(), nodes: out, daily, how: tree.how, today: todayTs,
+      from: archFrom !== null ? archFrom : liveFrom, liveFrom, archFrom, calls: entries.length,
+    };
+  }
+
+  // What a refresh depends on, as one string (2.7, b1): every log file in the retention window
+  // (path, size, mtime, the same facts the parse cache trusts), the feed, Claude Code's retention
+  // setting, the calendar day and the plugin settings. Cheap: the files were stat-ed anyway.
+  _refreshFingerprint(files, day30Ts, todayTs, retentionDays) {
+    const parts = [todayTs, retentionDays];
+    for (const f of files) { if (f.mtime < day30Ts) break; parts.push(f.path, f.size, f.mtime); }
+    try { const s = fs.statSync(RATELIMIT_FEED_PATH); parts.push('feed', s.size, s.mtimeMs); } catch (e) { parts.push('nofeed'); }
+    try { parts.push(JSON.stringify(this.plugin.settings)); } catch (e) { parts.push(Date.now()); }
+    return parts.join('|');
   }
 
   // Reads the weekly reset out of the newest weekly-limit message and stores it, unless the
@@ -3135,55 +4625,32 @@ class AnthropicUsageView extends obsidian.ItemView {
     // removing the Classic render path.
     el.addClass('au-nextgen');
 
+    // 2.7: mini view (Björn, 08.12.2026), for sidebars shared with many other plugins. Only the
+    // three rings of "Right Now"; the full view stays the default. Help mode always shows full.
+    // Björn, 14.12.2026: the mini view keeps the rail. Mini IS the Today page in small; Calendar,
+    // Analytics and Settings open full size while the setting stays on mini, and the Today icon
+    // (or ⊟) brings the mini view back.
+    const mini = this.plugin.settings.sidebarView === 'mini' && !this.helpVisible && this._activePage === 'today';
+    el.classList.toggle('au-mini', mini);
+    if (mini) { this._renderMini(el); return; }
+
     // ── Header (always present)
     const hdr = el.createEl('div', { cls: 'au-header' });
 
-    // Logo
-    const logoEl = hdr.createEl('div', { cls: 'au-logo' });
-    // "Usage" set apart in the brand yellow, matching the logo lockup (Björn, 30.09.2026).
-    // A proper name, not a verdict — hence the one place a status hue is allowed outside its role.
-    logoEl.innerHTML = LOGO_SVG + '<span class="au-logo-text">Token <span class="au-logo-accent">Usage</span></span>';
+    this._renderLogo(hdr);
 
     // Button group
     const btnWrap = hdr.createEl('div', { cls: 'au-header-btns' });
 
-    const dashBtn = btnWrap.createEl('button', { cls: 'au-dash-btn', text: 'Dashboard' });
-    dashBtn.title   = 'Open BI dashboard in browser (HTML + charts)';
-    dashBtn.onclick = () => this._generateDashboard();
-
-    const reportBtn = btnWrap.createEl('button', { cls: 'au-report-btn', text: 'Report' });
-    reportBtn.title   = 'Create Markdown report in vault and open it';
-    reportBtn.onclick = () => this._generateReport();
-
-    // CSV sits next to Dashboard and Report because it is the same kind of action — all three
-    // produce a file. Added 02.10.2026 after Björn's verdict on the command-palette-only
-    // version: "schön, selbsterklärend und einfach ist das nicht". A feature reachable only by
-    // typing its name into a palette is a feature most users never find.
-    //
-    // The menu names its own destination in its first, non-clickable line, so you can see where
-    // the files go BEFORE you click — rather than finding out afterwards by searching for them,
-    // which is exactly what happened with the Dashboard's browser downloads.
-    const csvBtn = btnWrap.createEl('button', { cls: 'au-csv-btn', text: 'CSV' });
-    csvBtn.title = t('csvBtnTitle');
-    csvBtn.onclick = (evt) => {
-      const folder = this.plugin.settings.csvPath || 'Token Usage Exports';
-      const menu = new obsidian.Menu();
-      menu.addItem(i => i.setTitle(t('csvMenuTarget', folder)).setDisabled(true));
-      menu.addSeparator();
-      for (const [key, label] of [
-        ['all',      t('csvMenuAll')],
-        ['projects', t('csvMenuProjects')],
-        ['daily',    t('csvMenuDaily')],
-        ['kpis',     t('csvMenuKpis')],
-      ]) {
-        menu.addItem(i => i.setTitle(label).setIcon('download').onClick(() => this._exportCsv(key)));
-      }
-      menu.showAtMouseEvent(evt);
-    };
-
+    // 2.7 (Björn, 17.12.2026: "die Buttons im Header werden immer größer"): Dashboard, Report and
+    // CSV moved to the Reports page in the rail, where there is room to explain them. The header
+    // keeps what every page needs: refresh, the view switch and help.
     const refreshBtn = btnWrap.createEl('button', { cls: 'au-refresh-btn', text: '↻' });
     refreshBtn.title   = 'Refresh now';
     refreshBtn.onclick = () => this.refresh();
+
+    // 2.7: switch to the mini view (Björn, 08.12.2026: setting plus a small button in the header).
+    this._viewToggleBtn(btnWrap, 'mini');
 
     // No ⚙ button here (v2.0): the rail has its own Settings icon, so a header button would
     // just be a redundant second entry point to the same page.
@@ -3191,7 +4658,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       cls:  'au-help-btn' + (this.helpVisible ? ' au-help-active' : ''),
       text: '?',
     });
-    helpBtn.title   = 'Help — glossary and concept explanations';
+    helpBtn.title   = 'Help: glossary and concept explanations';
     helpBtn.onclick = () => { this.helpVisible = !this.helpVisible; this.render(); };
 
     if (this.helpVisible) {
@@ -3227,13 +4694,80 @@ class AnthropicUsageView extends obsidian.ItemView {
     // page-specific content below scrolls underneath it. Since the five-page rail (v2.0) only
     // the live-timestamp line stays here — the heatmap moved to the Calendar page and the model
     // bar to Analytics, where each has room instead of squeezing every page down.
-    const anchor = content.createEl('div', { cls: 'au-content-anchor' });
-    const meta = anchor.createEl('div', { cls: 'au-meta' });
-    meta.createEl('span', { cls: 'au-live', text: `${this._watcher ? '● Live' : '○'} ${d.updatedAt.toLocaleTimeString('en-GB')}` });
+    this._renderAnchor(content, d);
 
     // Rest of the body goes through the rail's page dispatch.
     this._renderPages(content, d);
     this._renderFooter(content, d);
+  }
+
+  // ── Mini view (2.7) ───────────────────────────────────────────
+  // Björn, 08.12.2026: many users have plenty of plugins in the sidebar, space runs out fast.
+  // Decided: the three values of "Right Now" (5h window, Today, Week) with small rings (36 px),
+  // each with one line underneath (reading time or reset), everything else in the tooltip.
+  // No This Session. Rail, live line and footer with the reset time stay (Björn, 14.12.2026).
+  // Dashboard, Report and CSV move into one "⋯" menu.
+  // Same rule as everywhere since 2.5: a percentage only when Anthropic supplied it, so the mini
+  // view can never look more precise than the full one (it uses the very same _pulseItems()).
+  // Björn, 14.12.2026: logo, live line, rail and footer exactly as in the full view, so nothing
+  // jumps when switching; only the header buttons on the right and the page body differ.
+  _renderMini(el) {
+    const d = this.data;
+    const hdr = el.createEl('div', { cls: 'au-header' });
+    this._renderLogo(hdr);
+
+    const btnWrap = hdr.createEl('div', { cls: 'au-header-btns' });
+    // 2.7: no "⋯" menu any more, the Reports page is one click away in the rail.
+    const refreshBtn = btnWrap.createEl('button', { cls: 'au-refresh-btn', text: '↻' });
+    refreshBtn.title   = 'Refresh now';
+    refreshBtn.onclick = () => this.refresh();
+    this._viewToggleBtn(btnWrap, 'full');
+
+    // Same rail as the full view (Björn, 14.12.2026), so every page stays one click away.
+    const shell = el.createEl('div', { cls: 'au-shell au-mini-shell' });
+    this._renderRail(shell);
+    const body = shell.createEl('div', { cls: 'au-content au-mini-body' });
+    if (!d) { body.createEl('div', { cls: 'au-loading', text: t('loading') }); return; }
+    this._renderAnchor(body, d);
+    const { items } = this._pulseItems(d);
+    const colorOf = (v) => v === 'neutral' ? 'var(--au-gray)' : `var(--au-${v === 'bad' ? 'crit' : v})`;
+    // Same 44 px ring and type sizes as the full view (Björn, 14.12.2026: font sizes should match
+    // the full view; earlier builds had 28 and 36 px with smaller text inside the ring).
+    this._renderPulseRow(body, items, colorOf, 44, 1).classList.add('au-mini-row');
+    this._renderFooter(body, d);
+  }
+
+  // Logo lockup of the header, shared by full and mini view.
+  _renderLogo(hdr) {
+    const logoEl = hdr.createEl('div', { cls: 'au-logo' });
+    // "Usage" set apart in the brand yellow, matching the logo lockup (Björn, 30.09.2026).
+    // A proper name, not a verdict — hence the one place a status hue is allowed outside its role.
+    logoEl.innerHTML = LOGO_SVG + '<span class="au-logo-text">Token <span class="au-logo-accent">Usage</span></span>';
+    return logoEl;
+  }
+
+  // Live line pinned above the page content, shared by full and mini view.
+  _renderAnchor(parent, d) {
+    const anchor = parent.createEl('div', { cls: 'au-content-anchor' });
+    const meta = anchor.createEl('div', { cls: 'au-meta' });
+    meta.createEl('span', { cls: 'au-live', text: `${this._watcher ? '● Live' : '○'} ${d.updatedAt.toLocaleTimeString('en-GB')}` });
+    return anchor;
+  }
+
+  // Small button that switches between full and mini view and remembers the choice. `to` is the
+  // view the button switches TO. Same setting as Settings → Sidebar view.
+  _viewToggleBtn(parent, to) {
+    const btn = parent.createEl('button', { cls: 'au-refresh-btn au-view-btn', text: to === 'mini' ? '⊟' : '⊞' });
+    btn.title = t(to === 'mini' ? 'toMiniTip' : 'toFullTip');
+    btn.setAttribute('aria-label', btn.title);
+    btn.onclick = async () => {
+      this.plugin.settings.sidebarView = to;
+      // The mini view only exists on the Today page, so switching to it also goes there.
+      if (to === 'mini') { this._activePage = 'today'; this.helpVisible = false; }
+      await this.plugin.saveSettings();
+      this.render();
+    };
+    return btn;
   }
 
   // ── Footer ────────────────────────────────────────────────────
@@ -3269,6 +4803,8 @@ class AnthropicUsageView extends obsidian.ItemView {
       { key: 'today',     icon: 'bar-chart-2', label: t('today')         },
       { key: 'calendar',  icon: 'calendar',    label: t('railCalendar')  },
       { key: 'analytics', icon: 'activity',    label: t('railAnalytics') },
+      // 2.7: Dashboard, Report and CSV, see _renderReportsPage().
+      { key: 'reports',   icon: 'file-output', label: t('railReports')   },
       { key: 'settings',  icon: 'settings',    label: t('railSettings')  },
     ];
     for (const p of pages) {
@@ -3293,6 +4829,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       case 'overview':
       case 'analytics': this._renderAnalyticsPage(el, d); break;
       case 'calendar':  this._renderCalendarPage(el, d);  break;
+      case 'reports':   this._renderReportsPage(el, d);   break;
       case 'settings':  this._renderSettingsPage(el);     break;
       case 'today':
       default:          this._renderTodayPage(el, d);     break;
@@ -3306,10 +4843,68 @@ class AnthropicUsageView extends obsidian.ItemView {
   // reset. Today is no limit, it shows a multiple of the user's usual day. Underneath: the span at
   // which the user's 5h window has filled up so far, and, without a feed, how to get one.
   _renderLimitPulse(parent, d) {
+    const { items, off, wp, at } = this._pulseItems(d);
+    const { body } = this._makeSection(parent, 'limitPulse', t('limitPulseTitle'));
+    const colorOf = (v) => v === 'neutral' ? 'var(--au-gray)' : `var(--au-${v === 'bad' ? 'crit' : v})`;
+    this._renderPulseRow(body, items, colorOf, 44);
+
+    // ---- Further official windows, only if Anthropic reports them (e.g. a Fable weekly limit) ---
+    for (const x of (off.more || [])) {
+      const nm = moreWindowName(x.key);
+      body.createEl('div', { cls: 'au-section-sub au-pulse-basis',
+        text: t(nm.weekly ? 'pulseMoreWeekly' : 'pulseMore', nm.name, Math.round(x.pct), at(x.readAt)) });
+    }
+
+    // ---- Span of the user's own 5h hits ------------------------------------------------------
+    const sp = wp.span;
+    if (sp && sp.n > 0) {
+      const txt = sp.n === 1 ? t('pulseSpanOne', fmtTokens(sp.min)) : t('pulseSpan', fmtTokens(sp.min), fmtTokens(sp.max), sp.n);
+      const el = body.createEl('div', { cls: 'au-section-sub au-pulse-basis', text: txt });
+      el.title = t(sp.anchored ? 'pulseSpanTipFeed' : 'pulseSpanTipLogs');
+    }
+
+    // ---- Without a feed: one sentence and the way there --------------------------------------
+    if (!off.hasFeed) {
+      const hint = body.createEl('div', { cls: 'au-section-sub au-pulse-feedhint' });
+      hint.createSpan({ text: t('pulseFeedHint') + ' ' });
+      const a = hint.createEl('a', { text: t('pulseFeedLink'), href: '#' });
+      a.onclick = (e) => {
+        e.preventDefault();
+        const sub = (_lang && _lang !== 'en') ? _lang + '/' : '';
+        try { require('electron').shell.openExternal(HELP_URL + sub + '#feed'); } catch (err) {}
+      };
+    }
+  }
+
+  // The three rings of "Right Now" as one row. Shared by the full view (44 px) and the mini view
+  // (2.7, 28 px) so both always show the same figures, labels and tooltips. `maxLines` limits the
+  // lines under each ring; whatever is left out stays in the tooltip.
+  _renderPulseRow(parent, items, colorOf, size, maxLines) {
+    const row = parent.createEl('div', { cls: 'au-pulse-row' });
+    for (const it of items) {
+      const item = row.createEl('div', { cls: 'au-pulse-item' + (it.empty ? ' is-unofficial' : '') });
+      item.createEl('div', { cls: 'au-pulse-lbl', text: it.lbl });
+      const ringWrap = item.createEl('div', { cls: 'au-pulse-ring' });
+      ringWrap.innerHTML = auRingSvg(it.pct, colorOf(it.verdict), size, it.center);
+      item.createEl('div', { cls: `au-pulse-val au-pulse-val-${it.verdict}`, text: fmtTokens(it.val) });
+      // Mini view (one line): without an official value the ring already shows "–", so the line
+      // under it is the reset ("resets in ...", Björn 08.12.2026) rather than "no official value".
+      let order = it.lines;
+      if (maxLines === 1 && it.empty && it.lines.length > 1) order = [it.lines[it.lines.length - 1]].concat(it.lines.slice(0, -1));
+      const lines = maxLines != null ? order.slice(0, maxLines) : order;
+      for (const ln of lines) item.createEl('div', { cls: 'au-pulse-pct', text: ln });
+      const rest = maxLines != null ? order.slice(maxLines) : [];
+      item.title = `${fmtTokens(it.val)}` + (rest.length ? `\n${rest.join('\n')}` : '') + (it.tip ? `\n${it.tip}` : '');
+    }
+    return row;
+  }
+
+  // Figures for the three rings (5h window, Today, Week). Pulled out of _renderLimitPulse() in 2.7
+  // so the mini view uses exactly the same items. Unchanged rules: percentages only from Anthropic.
+  _pulseItems(d) {
     const wp  = d.weekPulse || {};
     const off = wp.official || {};
     const loc = localeFor(_lang);
-    const { body } = this._makeSection(parent, 'limitPulse', t('limitPulseTitle'));
     const now = Date.now();
     const at = (ms) => {
       const x = new Date(ms);
@@ -3374,43 +4969,7 @@ class AnthropicUsageView extends obsidian.ItemView {
         tip: off.hasFeed ? t('pulseNoReadingWk') : t('pulseTipNoFeed') });
     }
 
-    const row = body.createEl('div', { cls: 'au-pulse-row' });
-    for (const it of items) {
-      const item = row.createEl('div', { cls: 'au-pulse-item' + (it.empty ? ' is-unofficial' : '') });
-      item.createEl('div', { cls: 'au-pulse-lbl', text: it.lbl });
-      const ringWrap = item.createEl('div', { cls: 'au-pulse-ring' });
-      ringWrap.innerHTML = auRingSvg(it.pct, colorOf(it.verdict), 44, it.center);
-      item.createEl('div', { cls: `au-pulse-val au-pulse-val-${it.verdict}`, text: fmtTokens(it.val) });
-      for (const ln of it.lines) item.createEl('div', { cls: 'au-pulse-pct', text: ln });
-      item.title = `${fmtTokens(it.val)}` + (it.tip ? `\n${it.tip}` : '');
-    }
-
-    // ---- Further official windows, only if Anthropic reports them (e.g. a Fable weekly limit) ---
-    for (const x of (off.more || [])) {
-      const nm = moreWindowName(x.key);
-      body.createEl('div', { cls: 'au-section-sub au-pulse-basis',
-        text: t(nm.weekly ? 'pulseMoreWeekly' : 'pulseMore', nm.name, Math.round(x.pct), at(x.readAt)) });
-    }
-
-    // ---- Span of the user's own 5h hits ------------------------------------------------------
-    const sp = wp.span;
-    if (sp && sp.n > 0) {
-      const txt = sp.n === 1 ? t('pulseSpanOne', fmtTokens(sp.min)) : t('pulseSpan', fmtTokens(sp.min), fmtTokens(sp.max), sp.n);
-      const el = body.createEl('div', { cls: 'au-section-sub au-pulse-basis', text: txt });
-      el.title = t(sp.anchored ? 'pulseSpanTipFeed' : 'pulseSpanTipLogs');
-    }
-
-    // ---- Without a feed: one sentence and the way there --------------------------------------
-    if (!off.hasFeed) {
-      const hint = body.createEl('div', { cls: 'au-section-sub au-pulse-feedhint' });
-      hint.createSpan({ text: t('pulseFeedHint') + ' ' });
-      const a = hint.createEl('a', { text: t('pulseFeedLink'), href: '#' });
-      a.onclick = (e) => {
-        e.preventDefault();
-        const sub = (_lang && _lang !== 'en') ? _lang + '/' : '';
-        try { require('electron').shell.openExternal(HELP_URL + sub + '#feed'); } catch (err) {}
-      };
-    }
+    return { items, off, wp, at };
   }
 
   // Today page — strictly today or the last 7 days (Björn, 01.10.2026). Anything covering a
@@ -3420,7 +4979,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     // right now", which is the question the page exists for; the heatmap is the context for that
     // answer, so it reads better underneath it than above it.
     this._renderLimitPulse(el, d);
-    this._renderWeekHeatmap(el, d, d.entries7);
+    this._renderWeekHeatmap(el, d, d.entriesHeat || d.entries7);
     if (d.lastAction) {
       const la  = d.lastAction;
       const sec = el.createEl('div', { cls: 'au-section' });
@@ -3460,6 +5019,19 @@ class AnthropicUsageView extends obsidian.ItemView {
     this._renderPeriodTiles(el, '30-days', t('thirtyDays', d.reportPeriodDays), d.day30,
       d.reportPeriodDays, d.day30ActiveDays, d.periodSeries);
     this._renderModelBar(el, d.entries7);
+    this._renderCompaction(el, d.side7);
+  }
+
+  // 2.7 (Björn, 17.12.2026: "lass es uns gut und klar erklären"). Only when there was one in the
+  // last 7 days; the glossary entry "Compaction" explains it either way.
+  _renderCompaction(parent, s) {
+    if (!s || !s.count) return;
+    const full = n => n.toLocaleString(localeFor(_lang));
+    const sec = parent.createEl('div', { cls: 'au-section au-compact-section' });
+    sec.createEl('div', { cls: 'au-section-title', text: t('compactTitle') });
+    const line = sec.createEl('div', { cls: 'au-compact-line', text: t('compactLine', s.count, fmtTokens(s.counted), fmtTokens(s.cacheRead)) });
+    line.title = t('compactTip', s.count, full(s.counted), full(s.cacheRead), full(s.cacheWrite));
+    sec.createEl('div', { cls: 'au-section-sub', text: t('compactNote') });
   }
 
   // Calendar page (v2.0, Björn 30.09.2026; reduced to two months 01.10.2026) — nothing but the
@@ -3504,13 +5076,107 @@ class AnthropicUsageView extends obsidian.ItemView {
   // uses (buildSettingsUI(), shared, defined once), rendered directly into the panel instead of
   // a separate modal. refreshUI here is this.render() (redraws the whole panel, cheap and
   // already the pattern every other rail click uses) rather than a settings-tab-only display().
+  // Reports page (2.7, Björn 17./18.12.2026). Dashboard, Markdown report, vaults report and CSV,
+  // each with one sentence on what it is, its button, where the file goes and when it was last
+  // written, plus the settings that belong only to them (moved here from Settings, not doubled).
+  // Reverses the 30.09.2026 call against a report page in the rail: that was against a second
+  // door to the same header buttons, and the buttons are now only here.
+  _renderReportsPage(el, d) {
+    const s = this.plugin.settings;
+    const wrap = el.createEl('div', { cls: 'au-reports' });
+    wrap.createEl('div', { cls: 'au-rep-intro', text: t('repIntro') });
+    const card = (title, desc) => {
+      const c = wrap.createEl('div', { cls: 'au-rep-card' });
+      c.createEl('div', { cls: 'au-rep-title', text: title });
+      if (desc) c.createEl('div', { cls: 'au-rep-desc', text: desc });
+      return c;
+    };
+    const field = (c, label, hint) => {
+      const f = c.createEl('div', { cls: 'au-rep-field' });
+      if (label) f.createEl('div', { cls: 'au-rep-label', text: label });
+      const line = f.createEl('div', { cls: 'au-rep-line' });
+      if (hint) f.createEl('div', { cls: 'au-rep-hint', text: hint });
+      return line;
+    };
+    const pathField = (c, label, key, def, isFolder) => {
+      const line = field(c, label);
+      const inp = line.createEl('input', { cls: 'au-rep-input', attr: { type: 'text', placeholder: def, spellcheck: 'false' } });
+      inp.value = s[key] || def;
+      inp.addEventListener('change', async () => {
+        const v = isFolder ? inp.value.trim().replace(/^\/+|\/+$/g, '') : inp.value.trim().replace(/^\/+/, '');
+        if (!v) { inp.value = s[key] || def; return; }
+        s[key] = v;
+        await this.plugin.saveSettings();
+        this.render();
+      });
+      const rb = line.createEl('button', { cls: 'au-rep-icon' });
+      obsidian.setIcon(rb, 'folder-open');
+      rb.title = t('settingShowInFolder');
+      rb.setAttribute('aria-label', rb.title);
+      rb.onclick = () => revealInVault(this.app, s[key] || def);
+    };
+    const lastLine = (c, p) => {
+      let f = null;
+      try { f = this.app.vault.getAbstractFileByPath(p); } catch (e) { f = null; }
+      c.createEl('div', { cls: 'au-rep-last', text: f && f.stat ? t('repLast', fmtDateTime(f.stat.mtime, 'short')) : t('repNever') });
+    };
+    const action = (c, text, fn, cta) => {
+      const row = c.querySelector('.au-rep-btns') || c.createEl('div', { cls: 'au-rep-btns' });
+      const b = row.createEl('button', { cls: 'au-rep-btn' + (cta ? ' mod-cta' : ''), text });
+      b.onclick = async () => { await fn(); this.render(); };
+      return b;
+    };
+
+    // Report period first: it applies to the dashboard and both reports (and the long tile group
+    // on Analytics, which is why it refreshes).
+    const pc = card(t('settingReportPeriod'), null);
+    const pl = field(pc, '', t('repPeriodDesc'));
+    const sel = pl.createEl('select', { cls: 'au-rep-select dropdown' });
+    for (const [v, lab] of [['30', t('periodDays', 30)], ['60', t('periodDays', 60)], ['180', t('periodMonths', 6)], ['360', t('periodMonths', 12)]]) {
+      const o = sel.createEl('option', { text: lab });
+      o.value = v;
+    }
+    sel.value = String(s.reportPeriodDays || 30);
+    sel.addEventListener('change', async () => { s.reportPeriodDays = parseInt(sel.value, 10); await this.plugin.saveSettings(); this.refresh(); });
+
+    const dc = card(t('repDashTitle'), t('repDashDesc'));
+    action(dc, t('repDashBtn'), () => this._generateDashboard(), true);
+    pathField(dc, t('repFile'), 'dashboardPath', 'Token Usage Dashboard.html');
+    lastLine(dc, s.dashboardPath || 'Token Usage Dashboard.html');
+
+    const rc = card(t('repReportTitle'), t('repReportDesc'));
+    action(rc, t('repReportBtn'), () => this._generateReport(), true);
+    pathField(rc, t('repFile'), 'reportPath', 'Token Usage Report.md');
+    lastLine(rc, s.reportPath || 'Token Usage Report.md');
+
+    const vc = card(t('repVaultTitle'), t('repVaultDesc'));
+    action(vc, t('repVaultBtn'), () => this._generateVaultProjectReport(), true);
+    pathField(vc, t('repFile'), 'vaultReportPath', 'Vault_Token_Usage_Projects.md');
+    lastLine(vc, s.vaultReportPath || 'Vault_Token_Usage_Projects.md');
+
+    const cc = card(t('repCsvTitle'), t('repCsvDesc'));
+    action(cc, t('csvMenuAll'), () => this._exportCsv('all'), true);
+    for (const [key, label] of [['projects', t('csvMenuProjects')], ['daily', t('csvMenuDaily')], ['kpis', t('csvMenuKpis')], ['ptree', t('csvMenuPtree')]]) {
+      action(cc, label, () => this._exportCsv(key), false);
+    }
+    pathField(cc, t('repFolder'), 'csvPath', 'Token Usage Exports', true);
+    const fl = field(cc, t('settingCsvFormat'), t('repCsvFormatDesc'));
+    const fsel = fl.createEl('select', { cls: 'au-rep-select dropdown' });
+    for (const [v, lab] of [['intl', t('csvFormatIntl')], ['excel-eu', t('csvFormatEu')]]) {
+      const o = fsel.createEl('option', { text: lab });
+      o.value = v;
+    }
+    fsel.value = s.csvFormat === 'excel-eu' ? 'excel-eu' : 'intl';
+    fsel.addEventListener('change', async () => { s.csvFormat = fsel.value; await this.plugin.saveSettings(); });
+  }
+
   _renderSettingsPage(el) {
     const wrap = el.createEl('div', { cls: 'au-inline-settings' });
     buildSettingsUI(wrap, this.app, this.plugin, () => this.render());
   }
 
   // ── Activity calendar, one month grid ────────────────────────────
-  // One dot per past active day, banded against the same 29-day avgDaily baseline the Today
+  // One dot per past active day, banded against the same avgDaily baseline (all stored days) the Today
   // spike badge and the heatmap use (no second baseline concept). Every cell is clickable for
   // a personal day note.
   //
@@ -3605,14 +5271,14 @@ class AnthropicUsageView extends obsidian.ItemView {
       }
     }
 
-    const kinds = which === 'all' ? ['projects', 'daily', 'kpis'] : [which];
+    const kinds = which === 'all' ? ['projects', 'daily', 'kpis', 'ptree'] : [which];
     const stamp = csvIsoNode(Date.now());
     const written = [];
     for (const kind of kinds) {
       const rows = this._csvRows(kind);
       if (!rows || rows.length < 2) continue; // header only = nothing to say
       const path = (folder ? folder + '/' : '') + `token-usage-${kind}-${stamp}.csv`;
-      await this.app.vault.adapter.write(path, CSV_BOM + csvFromNode(rows));
+      await this.app.vault.adapter.write(path, CSV_BOM + csvFromNode(rows, this.plugin.settings.csvFormat));
       written.push(path);
     }
     if (written.length === 0) { new obsidian.Notice(t('csvNoData')); return; }
@@ -3628,6 +5294,32 @@ class AnthropicUsageView extends obsidian.ItemView {
   _csvRows(kind) {
     const d = this.data;
     const series = d.periodSeries || [];
+
+    // 2.7: project tree, the same columns as the dashboard's "Project tree" download, here for all
+    // three periods at once (7 days, 30 days, all). Nothing without a project folder.
+    if (kind === 'ptree') {
+      const P = this._projectsPayloadSafe();
+      if (!P || !P.nodes || !P.nodes.length) return null;
+      const roots = P.roots || [];
+      const num = v => { v = Number(v); return Number.isFinite(v) ? v : 0; };
+      const pct = (a, b) => b ? Math.round(num(a) / b * 100) : 0;
+      const special = n => n.kind === 'cross' || n.kind === 'none' || n.kind === 'tu';
+      const label = n => n.kind === 'cross' ? 'Cross-project' : n.kind === 'none' ? 'Unassigned' : n.kind === 'tu' ? n.k.slice(4) + ' (tu-project)' : n.k;
+      const rootOf = k => roots.find(r => k === r || k.startsWith(r + '/')) || null;
+      const rows = [['Period', 'Level', 'Path', 'Kind', 'Tokens with subfolders', 'Tokens directly here', 'Minutes with Claude (est.)', 'Responses', 'Sessions', 'Active days', 'Direct %', 'Merged %', 'Last active', 'Status']];
+      const nodes = P.nodes.slice().sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : 0);
+      for (const [per, name] of [['d7', '7 days'], ['d30', '30 days'], ['all', 'all']]) {
+        for (const n of nodes) {
+          const tt = n.p && n.p[per] && n.p[per].t, o = n.p && n.p[per] && n.p[per].o;
+          if (!tt || !num(tt[2])) continue;
+          const r = special(n) ? null : rootOf(n.k);
+          const lvl = r === null ? '' : (r === n.k ? 0 : n.k.slice(r.length + 1).split('/').length);
+          rows.push([name, lvl, label(n), n.kind, num(tt[0]), o ? num(o[0]) : 0, Math.round(num(tt[1]) / 60), num(tt[2]), num(tt[5]), num(tt[6]),
+            pct(tt[3], num(tt[0])), pct(tt[4], num(tt[0])), num(tt[8]) ? csvIsoNode(num(tt[8])) : '', n.st ? (n.st.status || '') : '']);
+        }
+      }
+      return rows;
+    }
 
     if (kind === 'projects') {
       const rows = [['Level', 'Vault / root', 'Sub-project', 'Tokens', '% of parent', 'Active days', 'First active', 'Last active']];
@@ -4063,7 +5755,7 @@ class AnthropicUsageView extends obsidian.ItemView {
 
   // ── NextGen sidebar (UI relaunch Phase 2, behind Settings → Sidebar appearance) ─────
   // Classic's render()/_renderPeriod()/_statRow() above are untouched by this section —
-  // Today is the only period with a belastbare 29-day baseline (spikeRatioByType, computed
+  // Today is the only period with a reliable baseline over all stored days (spikeRatioByType, computed
   // in refresh()), so it is the only one with its own NextGen row renderer. This Session/
   // 7 Days/30 Days keep using the shared _renderPeriod()/_statRow() in both sidebar modes.
   _renderPeriodToday(parent, d) {
@@ -4113,7 +5805,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       ? (Math.log(1 + value) / Math.log(1 + max) * 100).toFixed(1)
       : 0;
     bar.style.width = pct + '%';
-    // 'neutral' (no 29-day baseline yet, e.g. brand-new install) renders no glyph at all —
+    // 'neutral' (no baseline yet, e.g. brand-new install) renders no glyph at all —
     // no basis to claim a verdict, better silent than a guess.
     if (verdict && verdict !== 'neutral') {
       const glyph = row.createEl('span', {
@@ -4136,9 +5828,10 @@ class AnthropicUsageView extends obsidian.ItemView {
   // standalone HTML file, the sidebar must keep working in any Obsidian theme). `series` is the
   // day-by-day data backing the sparklines — d.chart7 for the 7-Days section, d.periodSeries for
   // N-Days (see refresh()). `totalBadge` is optional and only ever passed for the 7-Days section's
-  // Total Tokens tile (the community-requested outlier badge, reusing the same 29-day baseline
-  // Today's spike badge already uses — see spikeRatioWeek in refresh()); N-Days deliberately never
-  // gets one (comparing a 30–360 day average against a 29-day baseline isn't a clean comparison).
+  // Total Tokens tile (the community-requested outlier badge, reusing the same all-stored-days
+  // baseline Today's spike badge already uses — see spikeRatioWeek in refresh()); N-Days
+  // deliberately never gets one (its period is essentially the baseline itself, so the comparison
+  // would say nothing).
   _renderPeriodTiles(parent, key, title, stats, periodDays, activeDays, series, totalBadge) {
     if (stats.count === 0) return;
     const { body } = this._makeSection(parent, key, title);
@@ -4217,7 +5910,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       const todayTs = dayStart(new Date());
       const byDay = new Map(); // dayTs -> entries[]
       for (const e of entries) {
-        const dTs = dayStart(new Date(e.timestamp));
+        const dTs = entryDay(e);
         if (!byDay.has(dTs)) byDay.set(dTs, []);
         byDay.get(dTs).push(e);
       }
@@ -4246,19 +5939,75 @@ class AnthropicUsageView extends obsidian.ItemView {
         if (moved > 0) new obsidian.Notice(t('archiveDatesFixed', moved));
       }
 
+      // 2.7: limit details per day (hours, 5h windows, hits, official readings), see
+      // archiveLimitDetails(). A window belongs to the day it opened; one that opened yesterday
+      // can still be running, so yesterday is kept up to date like today.
+      const limitFeed   = readRateLimitFeed(daysAgoTs(this.data.retentionDays || DEFAULT_RETENTION_DAYS));
+      const limitDetail = archiveLimitDetails(entries, limitFeed, this.data.rateLimitEvents || []);
+      const yesterdayTs = dayStart(new Date(todayTs - 12 * 3_600_000));
+
+      // 2.7, phase 4: this device's project rows per day, see projArchiveLines(). Only with a
+      // project folder set and a device ID. The tree is computed once per run and only when a day
+      // needs its rows; today's rows at most every 10 minutes (a full refresh can come every minute
+      // while Claude works, the tree costs about 65 ms on 20,000 responses).
+      const roots    = (this.plugin.settings.projectFolders || []).filter(Boolean);
+      const deviceId = roots.length ? deviceIdOf() : null;
+      const rootsKey = JSON.stringify(roots);
+      let perDay = null;
+      const projRowsOf = (dTs) => {
+        if (!perDay) {
+          const tree = this._projectTree();
+          perDay = tree && tree.perDay ? tree.perDay : new Map();
+          this._projArchiveAt = Date.now();
+        }
+        return perDay.get(dTs) || [];
+      };
+      // Whether this device's rows of a day are rewritten. A day never shrinks: fewer responses in
+      // the logs than the rows hold (logs partly deleted) keeps the rows. Otherwise rewritten when
+      // missing, of an older version, written for other project folders, or holding fewer
+      // responses than the logs.
+      const projNeeded = (own, calls, isToday) => {
+        if (!deviceId) return false;
+        if (!own) return true;
+        if (calls < own.calls) return false;
+        const due = own.v < PROJ_ARCHIVE_VERSION || JSON.stringify(own.roots) !== rootsKey || calls > own.calls;
+        if (due && isToday && perDay === null && this._projArchiveAt
+          && Date.now() - this._projArchiveAt < PROJ_ARCHIVE_TODAY_MS && JSON.stringify(own.roots) === rootsKey) return false;
+        return due;
+      };
+
       for (const [dTs, dayEntries] of byDay) {
         const isToday  = dTs === todayTs;
         const dateStr  = localDateStr(dTs);
         const filePath = `${folder}/${dateStr}.md`;
         const existing = this.plugin.app.vault.getAbstractFileByPath(filePath);
 
-        // Past day already archived: rewrite only if the logs hold more responses than the file
-        // (heals days cut short before 2.6), never fewer (logs partly deleted by Claude Code).
+        // Past day already archived: never rewritten with fewer responses than the file holds (logs
+        // partly deleted by Claude Code, or another device archived more that day). Rewritten when
+        // the logs hold more (heals days cut short before 2.6), and since 2.7 also with the same
+        // number when the file has no limit details yet (backfill as long as the logs are complete)
+        // or when it is yesterday (a 5h window may still be running past midnight).
         // Right after the migration the metadata cache may still describe the old contents, so
         // that run reads the files themselves.
+        let full = true;
         if (existing && !isToday && !forceRewrite) {
           const archived = await this._archivedCalls(existing, !migrateRun);
-          if (dayEntries.length <= archived) continue;
+          if (dayEntries.length < archived) full = false;
+          else if (dayEntries.length === archived && dTs !== yesterdayTs
+            && await this._hasLimitDetail(existing, !migrateRun)) full = false;
+        }
+        // 2.7: the project rows have their own rule (projNeeded). A day whose totals stay as they
+        // are (another device wrote more that day, or the file is complete) still gets this
+        // device's rows, spliced into the file without touching anything else in it.
+        if (!full) {
+          if (!deviceId) continue;
+          const own = await this._projOwnMeta(existing, !migrateRun, deviceId);
+          if (!projNeeded(own, dayEntries.length, isToday)) continue;
+          const current = await this.plugin.app.vault.read(existing);
+          const sec = projArchiveSection(current, deviceId);
+          const next = projArchiveSplice(current, sec.others.concat(projArchiveLines(deviceId, roots, dayEntries.length, projRowsOf(dTs))));
+          if (next !== current) await this.plugin.app.vault.modify(existing, next);
+          continue;
         }
 
         const agg      = aggregate(dayEntries);
@@ -4280,10 +6029,18 @@ class AnthropicUsageView extends obsidian.ItemView {
           rootTok[rootLabel].total += tok;
           rootTok[rootLabel].projects[projLabel] = (rootTok[rootLabel].projects[projLabel] || 0) + tok;
         }
-        const content = this._buildArchiveContent(dateStr, agg, sessions, modelCts, modelTok, rootTok);
+        let content = this._buildArchiveContent(dateStr, agg, sessions, modelCts, modelTok, rootTok,
+          limitDetail.get(dTs) || { hours: {}, windows: [], hits: [], readings: [] });
+
+        // 2.7: the byProject section survives the rewrite. Other devices' blocks are kept line for
+        // line, this device's block is rewritten by projNeeded() or kept as it is.
+        const current = existing ? await this.plugin.app.vault.read(existing) : '';
+        const sec = projArchiveSection(current, deviceId);
+        let ownLines = sec.ownLines;
+        if (projNeeded(sec.own, dayEntries.length, isToday)) ownLines = projArchiveLines(deviceId, roots, dayEntries.length, projRowsOf(dTs));
+        content = projArchiveSplice(content, sec.others.concat(ownLines));
 
         if (existing) {
-          const current = await this.plugin.app.vault.read(existing);
           if (current !== content) await this.plugin.app.vault.modify(existing, content);
         } else {
           await this.plugin.app.vault.create(filePath, content);
@@ -4292,6 +6049,10 @@ class AnthropicUsageView extends obsidian.ItemView {
       }
 
       if (newlyArchived > 1) new obsidian.Notice(t('archiveBackfilled', newlyArchived));
+
+      // 2.7: lossless copy of the official readings into the vault, see _backupFeed().
+      // Own try: a failed copy must not keep the archive run from finishing.
+      try { await this._backupFeed(folder); } catch (e) { console.error('Token Usage feed backup error:', e); }
 
       // Mark the run as done only after the loop actually completed. On an exception we fall
       // into catch below without setting the flag, so the next refresh simply tries again rather
@@ -4321,6 +6082,139 @@ class AnthropicUsageView extends obsidian.ItemView {
     return m ? Number(m[1]) : 0;
   }
 
+  // Whether an archive file already carries the limit details of this plugin version (2.7).
+  async _hasLimitDetail(file, trustCache) {
+    if (trustCache) {
+      const fc = this.plugin.app.metadataCache.getFileCache(file);
+      const fm = fc && fc.frontmatter;
+      if (fm && typeof fm.limitDetail === 'number') return fm.limitDetail >= LIMIT_DETAIL_VERSION;
+    }
+    const text = await this.plugin.app.vault.read(file);
+    const m = /^limitDetail:[ \t]*(\d+)[ \t]*\r?$/m.exec(text);
+    return !!m && Number(m[1]) >= LIMIT_DETAIL_VERSION;
+  }
+
+  // This device's project block in an archive file (2.7): { v, calls, roots } or null. Same cache
+  // rule as _archivedCalls(): the file itself is read when the cache has no frontmatter for it.
+  async _projOwnMeta(file, trustCache, deviceId) {
+    if (trustCache) {
+      const fc = this.plugin.app.metadataCache.getFileCache(file);
+      const fm = fc && fc.frontmatter;
+      if (fm) {
+        const b = fm.byProject && typeof fm.byProject === 'object' ? fm.byProject[deviceId] : null;
+        if (!b || typeof b !== 'object') return null;
+        let roots = b.roots;
+        if (typeof roots === 'string') { try { roots = JSON.parse(roots); } catch (e) { roots = null; } }
+        return { v: Number(b.v) || 0, calls: Number(b.calls) || 0, roots: Array.isArray(roots) ? roots : null };
+      }
+    }
+    return projArchiveSection(await this.plugin.app.vault.read(file), deviceId).own;
+  }
+
+  // Project rows of archived days strictly before `beforeTs` (2.7, for the Projects tab): one entry
+  // per day, { ts, devices: { <id>: { calls, roots, nodes } } }. Every device's block is returned;
+  // which ones are shown (this device, or all added up, issue #4) is decided by the caller. Like
+  // _readArchiveDays(), a sync conflict copy of a day only counts when the regular file is missing.
+  _readArchiveProjects(beforeTs) {
+    const folder = (this.plugin.settings.archivePath || 'Token Usage Archive').trim();
+    const folderFile = this.plugin.app.vault.getAbstractFileByPath(folder);
+    if (!folderFile || !folderFile.children) return [];
+    const byTs = new Map();
+    for (const file of folderFile.children) {
+      if (!file.path || !file.path.endsWith('.md')) continue;
+      const fm = this.plugin.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!fm || !fm.date || !fm.byProject || typeof fm.byProject !== 'object') continue;
+      const dTs = archiveDayTs(fm.date, fm.dateBasis === 'local');
+      if (dTs == null || dTs >= beforeTs) continue;
+      const devices = {};
+      for (const [id, b] of Object.entries(fm.byProject)) {
+        if (!b || typeof b !== 'object' || !Array.isArray(b.nodes)) continue; // not a device block
+        const nodes = b.nodes.filter(n => n && typeof n === 'object' && typeof n.kind === 'string');
+        devices[id] = { calls: Number(b.calls) || 0, roots: Array.isArray(b.roots) ? b.roots : [], nodes };
+      }
+      if (!Object.keys(devices).length) continue;
+      const regular = file.path.split('/').pop() === `${archiveDateStr(fm.date)}.md`;
+      const prev = byTs.get(dTs);
+      if (!prev || (regular && !prev.regular)) byTs.set(dTs, { day: { ts: dTs, devices }, regular });
+    }
+    return [...byTs.values()].map(x => x.day).sort((a, b) => a.ts - b.ts);
+  }
+
+  // Lossless copy of the feed (~/.claude/ratelimit-log.jsonl) into the vault (2.7, Björn
+  // 09.12.2026). The feed is the only record of Anthropic's own percentages; it lives outside the
+  // vault, so no sync or backup ever saw it. Every line is copied unchanged, one file per month and
+  // device (<archive>/Limits/feed-YYYY-MM-<device>.jsonl), so two devices syncing the same vault
+  // never write into the same file. Append only: a line already in the vault is not written again,
+  // nothing in the vault is ever removed, even if the feed file shrinks or is deleted. Test lines
+  // (session "test") stay out.
+  async _backupFeed(folder) {
+    let raw;
+    try {
+      if (!fs.existsSync(RATELIMIT_FEED_PATH)) return;
+      raw = fs.readFileSync(RATELIMIT_FEED_PATH, 'utf8');
+    } catch (e) { return; }
+    if (raw === this._feedBackupRaw) return; // unchanged since the last run
+    const vault = this.plugin.app.vault;
+    // 2.7: files are named after the random device ID (issue #4: never the computer's name). No
+    // ID: no copy in this run, the next run tries again.
+    const device = deviceIdOf();
+    if (!device) return;
+    await this._renameHostFeedFiles(folder, device);
+    const byMonth = new Map();
+    for (const line of raw.split('\n')) {
+      const s = line.trim();
+      if (!s) continue;
+      let o;
+      try { o = JSON.parse(s); } catch (e) { continue; }
+      if (!o || typeof o.ts !== 'number' || o.session === 'test') continue;
+      const m = localDateStr(o.ts).slice(0, 7);
+      if (!byMonth.has(m)) byMonth.set(m, []);
+      byMonth.get(m).push(s);
+    }
+    if (byMonth.size === 0) { this._feedBackupRaw = raw; return; }
+    const sub = `${folder}/Limits`;
+    if (!vault.getAbstractFileByPath(sub)) {
+      try { await vault.createFolder(sub); } catch (e) { /* race with a previous run, ignore */ }
+    }
+    for (const [m, lines] of byMonth) {
+      const p = `${sub}/feed-${m}-${device}.jsonl`;
+      const f = vault.getAbstractFileByPath(p);
+      const cur = f ? await vault.read(f) : '';
+      const have = new Set(cur.split('\n').map(x => x.trim()).filter(Boolean));
+      const add = [];
+      for (const s of lines) if (!have.has(s)) { have.add(s); add.push(s); }
+      if (add.length === 0) continue;
+      const text = cur + (cur && !cur.endsWith('\n') ? '\n' : '') + add.join('\n') + '\n';
+      if (f) await vault.modify(f, text);
+      else await vault.create(p, text);
+    }
+    this._feedBackupRaw = raw;
+  }
+
+  // One-time rename for the 2.7 test builds, which named the feed copies after the computer
+  // (feed-YYYY-MM-<hostname>.jsonl). Only files of this very computer are renamed to the device ID,
+  // and only when no file of that name exists yet; nothing is merged or deleted. Released versions
+  // never wrote such files, so for everyone else this finds nothing. Through the file manager, so
+  // Obsidian keeps any links.
+  async _renameHostFeedFiles(folder, device) {
+    if (this._hostFeedChecked) return;
+    this._hostFeedChecked = true;
+    let host = '';
+    try { host = (os.hostname() || '').replace(/[^A-Za-z0-9_-]/g, '_'); } catch (e) { return; }
+    if (!host || host === device) return;
+    const vault = this.plugin.app.vault;
+    const sub = vault.getAbstractFileByPath(`${folder}/Limits`);
+    if (!sub || !Array.isArray(sub.children)) return;
+    const re = new RegExp(`^feed-(\\d{4}-\\d{2})-${host.replace(/[-]/g, '\\-')}\\.jsonl$`);
+    for (const f of sub.children.slice()) {
+      const m = re.exec(f.name || '');
+      if (!m) continue;
+      const to = `${folder}/Limits/feed-${m[1]}-${device}.jsonl`;
+      if (vault.getAbstractFileByPath(to)) continue;
+      try { await this.plugin.app.fileManager.renameFile(f, to); } catch (e) { console.error('Token Usage feed rename error:', e); }
+    }
+  }
+
   // One-time move of the archive files to the local day they really hold (2.6). Before 2.6 a
   // file was named after the UTC date of local midnight, so east of UTC (Europe, Asia) every
   // file carried the date of the day before. Each file not yet marked `dateBasis: local` gets
@@ -4348,7 +6242,8 @@ class AnthropicUsageView extends obsidian.ItemView {
       const to = localDateStr(dayTs);
       const newText = text
         .replace(/^date: \d{4}-\d{2}-\d{2}[ \t]*$/m, `date: ${to}\ndateBasis: local`)
-        .replace(`# Token Usage — ${m[1]}`, `# Token Usage — ${to}`);
+        // Files written up to 2.6.1 have a dash in the heading, newer ones a colon. Both are read.
+        .replace(new RegExp(`^# Token Usage(?: \\u2014|:) ${m[1]}`, 'm'), `# Token Usage: ${to}`);
       plan.push({ file, from: m[1], to, newText });
     }
 
@@ -4376,7 +6271,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     return moved;
   }
 
-  _buildArchiveContent(dateStr, agg, sessions, modelCts, modelTok, rootTok) {
+  _buildArchiveContent(dateStr, agg, sessions, modelCts, modelTok, rootTok, lim) {
     const calls = agg.count;
     const lines = [];
     lines.push('---');
@@ -4387,6 +6282,9 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push(`output: ${agg.output}`);
     lines.push(`cacheCreate: ${agg.cacheCreate}`);
     lines.push(`cacheRead: ${agg.cacheRead}`);
+    // 2.7: the 1h/5m split of cache writes (0 in logs that predate it).
+    lines.push(`cacheCreate1h: ${agg.cacheCreate1h || 0}`);
+    lines.push(`cacheCreate5m: ${agg.cacheCreate5m || 0}`);
     lines.push(`calls: ${calls}`);
     lines.push(`sessions: ${sessions}`);
     lines.push('models:');
@@ -4413,9 +6311,22 @@ class AnthropicUsageView extends obsidian.ItemView {
         lines.push(`    "${projLabel.replace(/"/g, '\\"')}": ${tok}`);
       }
     }
+    // 2.7: limit details, see archiveLimitDetails(). Each item is written as JSON, which is valid
+    // YAML flow syntax, so quoting of times and labels never depends on hand-written rules.
+    if (lim) {
+      lines.push(`limitDetail: ${LIMIT_DETAIL_VERSION}`);
+      lines.push('hours:');
+      for (const h of Object.keys(lim.hours).sort()) lines.push(`  "${h}": ${JSON.stringify(lim.hours[h])}`);
+      lines.push('windows5h:');
+      for (const w of lim.windows) lines.push(`  - ${JSON.stringify(w)}`);
+      lines.push('limitHits:');
+      for (const h of lim.hits) lines.push(`  - ${JSON.stringify(h)}`);
+      lines.push('limitReadings:');
+      for (const r of lim.readings) lines.push(`  - ${JSON.stringify(r)}`);
+    }
     lines.push('---');
     lines.push('');
-    lines.push(`# Token Usage — ${dateStr}`);
+    lines.push(`# Token Usage: ${dateStr}`);
     lines.push('');
     lines.push('| Metric | Value |');
     lines.push('|---|---|');
@@ -4435,6 +6346,27 @@ class AnthropicUsageView extends obsidian.ItemView {
       lines.push(`| ${name} | ${count.toLocaleString('en-GB')} | ${pct}% |`);
     }
     lines.push('');
+    // 2.7: readable view of the limit details. The frontmatter above stays the full record.
+    if (lim && (lim.windows.length || lim.hits.length)) {
+      const hm = (iso) => iso ? iso.slice(11, 16) : '';
+      lines.push('**5h windows opened this day:**');
+      lines.push('');
+      lines.push('| Opened | Resets | Input + Output | Cache Read | Calls | Anthropic (last reading) | Limit hit |');
+      lines.push('|---|---|---|---|---|---|---|');
+      for (const w of lim.windows) {
+        const reading = w.readings ? `${w.lastPct}% at ${hm(w.lastAt)}` : '';
+        lines.push(`| ${hm(w.start)}${w.official ? '' : ' *'} | ${hm(w.end)} | ${fmtTokens(w.input + w.output)} | ${fmtTokens(w.cacheRead)} | ${w.calls} | ${reading} | ${w.hitAt ? hm(w.hitAt) : ''} |`);
+      }
+      lines.push('');
+      if (lim.windows.some(w => !w.official)) {
+        lines.push('\\* Opening time rebuilt from the logs, no official reading for this window.');
+        lines.push('');
+      }
+      if (lim.hits.length) {
+        lines.push(`**Limit hits:** ${lim.hits.map(h => `${hm(h.at)} (${h.type === 'weekly' ? 'weekly' : '5h'})`).join(', ')}`);
+        lines.push('');
+      }
+    }
     return lines.join('\n');
   }
 
@@ -4497,6 +6429,72 @@ class AnthropicUsageView extends obsidian.ItemView {
     return [...byTs.values()].map(x => x.day);
   }
 
+  // Limits tab of the Dashboard (2.7, Björn 09.12. and 14.12.2026). One entry per day with the
+  // limit details: hours, 5h windows, hits, official readings. Days the logs still cover come from
+  // archiveLimitDetails() on the live data, the same function the archive is written with, so both
+  // sources look alike. A day the archive holds more responses for (logs partly deleted) comes
+  // from the archive, the same "a day never shrinks" rule as _buildDaysBetween(). Days archived
+  // before 2.7, or after their logs were gone, carry totals only (detail: false). Percentages in
+  // here are Anthropic's readings with their time, nothing is estimated.
+  _limitsPayload() {
+    const d = this.data || {};
+    const retentionDays = d.retentionDays || DEFAULT_RETENTION_DAYS;
+    const liveFloorTs = daysAgoTs(retentionDays);
+    const todayTs = dayStart(new Date());
+    const callsOf = (hours) => Object.values(hours || {}).reduce((s, b) => s + ((b && b.calls) || 0), 0);
+    const arr = (v) => (Array.isArray(v) ? v : []);
+    const days = new Map(); // dayTs -> { day, regular }
+
+    const folder = (this.plugin.settings.archivePath || 'Token Usage Archive').trim();
+    const folderFile = this.plugin.app.vault.getAbstractFileByPath(folder);
+    if (folderFile && folderFile.children) {
+      for (const file of folderFile.children) {
+        if (!file.path || !file.path.endsWith('.md')) continue;
+        const cache = this.plugin.app.metadataCache.getFileCache(file);
+        const fm = cache && cache.frontmatter;
+        if (!fm || !fm.date) continue;
+        const dTs = archiveDayTs(fm.date, fm.dateBasis === 'local');
+        if (dTs == null) continue;
+        const day = { ts: dTs, date: localDateStr(dTs), calls: fm.calls || 0, detail: false };
+        if (typeof fm.limitDetail === 'number' && fm.limitDetail >= 1) {
+          day.detail   = true;
+          day.hours    = fm.hours && typeof fm.hours === 'object' ? fm.hours : {};
+          day.windows  = arr(fm.windows5h);
+          day.hits     = arr(fm.limitHits);
+          day.readings = arr(fm.limitReadings);
+        }
+        // Same rule as _readArchiveDays(): the file named exactly after its date beats a sync copy.
+        const regular = file.path.split('/').pop() === `${archiveDateStr(fm.date)}.md`;
+        const prev = days.get(dTs);
+        if (!prev || (regular && !prev.regular)) days.set(dTs, { day, regular });
+      }
+    }
+
+    const live = archiveLimitDetails(d.entries30 || [], readRateLimitFeed(liveFloorTs), d.rateLimitEvents || []);
+    for (const [dTs, lim] of live) {
+      if (dTs < liveFloorTs || dTs > todayTs) continue;
+      const calls = callsOf(lim.hours);
+      const a = days.get(dTs);
+      if (a && a.day.detail && a.day.calls > calls) continue;
+      days.set(dTs, { day: { ts: dTs, date: localDateStr(dTs), calls, detail: true,
+        hours: lim.hours, windows: lim.windows, hits: lim.hits, readings: lim.readings }, regular: true });
+    }
+
+    const limFolder = this.plugin.app.vault.getAbstractFileByPath(`${folder}/Limits`);
+    const feedFiles = limFolder && limFolder.children
+      ? limFolder.children.filter(f => f.name && f.name.endsWith('.jsonl'))
+        .map(f => ({ name: f.name, kb: Math.max(1, Math.round(((f.stat && f.stat.size) || 0) / 1024)) }))
+        .sort((a, b) => a.name.localeCompare(b.name))
+      : [];
+
+    return {
+      tage: [...days.values()].map(x => x.day).sort((a, b) => a.ts - b.ts)
+        .map(x => { const { ts, ...rest } = x; return rest; }),
+      feedFiles, archiv: folder, archiveOn: this.plugin.settings.archiveEnabled !== false,
+      today: localDateStr(todayTs), liveFrom: localDateStr(liveFloorTs), now: Date.now(),
+    };
+  }
+
   // Tokens since recording began (2.6, Björn 03.11.2026). Same two sources as _buildDaysBetween():
   // the live logs for the days Claude Code still keeps, the daily archive for everything older.
   // Recording begins on the first day either source has data for. The total can only reach back as
@@ -4512,7 +6510,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       if (a.reqs > 0 && (firstTs === null || a.ts < firstTs)) firstTs = a.ts;
     }
     for (const e of (d.entries30 || [])) {
-      const day = dayStart(new Date(e.timestamp));
+      const day = entryDay(e);
       if (firstTs === null || day < firstTs) firstTs = day;
     }
     const base = { firstTs: null, activeDays: 0, retentionDays, archiveEnabled: this.plugin.settings.archiveEnabled !== false };
@@ -4562,7 +6560,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     // (for the sidebar's period total), not just on manual Dashboard/Report generation.
     const liveByDay = new Map();
     for (const e of entries) {
-      const dTs = dayStart(new Date(e.timestamp));
+      const dTs = entryDay(e);
       if (dTs < liveFloorTs) continue;
       if (!liveByDay.has(dTs)) liveByDay.set(dTs, []);
       liveByDay.get(dTs).push(e);
@@ -4780,7 +6778,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push(`| Reuse Factor (Read/Write) | ${tc > 0 ? (tr / tc).toFixed(1) : 0}x |`, '');
     if (reportPeriodDays > (d.retentionDays || 30)) {
       const activeInPeriod = this._buildDayRange(reportPeriodDays).filter(x => x.reqs > 0).length;
-      lines.push(`> ${activeInPeriod} of ${reportPeriodDays} days had activity — the rest were quiet days (weekends, time off) or predate what's archived.`, '');
+      lines.push(`> ${activeInPeriod} of ${reportPeriodDays} days had activity: the rest were quiet days (weekends, time off) or predate what's archived.`, '');
     }
 
     lines.push('## 7-Day Overview', '', '| Date | Input | Output | Total |', '|---|---|---|---|');
@@ -4828,8 +6826,8 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push('tags: [plugin, token-usage, vault-report]');
     lines.push(`date: ${localDateStr(now)}`);
     lines.push(`updated: "${ts}"`);
-    lines.push('---', '', '# Vault Token Usage — Projects', '');
-    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}. Covers the last ${reportPeriodDays} days (Settings → Report period).`, '');
+    lines.push('---', '', '# Token Usage: Vaults', '');
+    lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}. Covers the last ${reportPeriodDays} days (Reports page in the sidebar → Report period).`, '');
 
     lines.push('## Overview', '');
     if (overview.length > 0) {
@@ -4866,10 +6864,10 @@ class AnthropicUsageView extends obsidian.ItemView {
     // activity happened directly at the root, no cwd drift — are skipped, nothing to add).
     const rootsWithProjects = overview.filter(p => p.projects.length > 0);
     if (rootsWithProjects.length > 0) {
-      lines.push('## Project Detail', '');
-      lines.push('> Sub-folder breakdown within each vault — reflects `cwd` drift during sessions (e.g. a tool call briefly working in a subfolder), not necessarily deliberate per-project effort. For a spreadsheet-friendly pull, copy the tables below into Excel.', '');
+      lines.push('## Sub-folder Detail', '');
+      lines.push('> Sub-folder breakdown within each vault: reflects `cwd` drift during sessions (e.g. a tool call briefly working in a subfolder), not necessarily deliberate per-project effort. For a spreadsheet-friendly pull, copy the tables below into Excel.', '');
       for (const root of rootsWithProjects) {
-        lines.push(`### ${root.label}`, '', '| Project | Tokens | % of vault |', '|---|---|---|');
+        lines.push(`### ${root.label}`, '', '| Sub-folder | Tokens | % of vault |', '|---|---|---|');
         for (const p of root.projects) {
           lines.push(`| ${p.label} | ${fmt(p.tokens)} | ${p.pct}% |`);
         }
@@ -5015,14 +7013,17 @@ class AnthropicUsageView extends obsidian.ItemView {
       // percentages against the empirical limit estimates above.
       currentWindow5h: d.window5h.total || 0,
       todayTotal: billedOf(d.today),
-      // 29-day average per active day. Since 2.0 this is what "Today" is measured against —
+      // Average per active day over all stored days before today. Since 2.0 this is what "Today" is measured against —
       // there is no daily limit to compare with, so the honest reference is the user's own
       // normal. Same figure the sidebar heatmap and verdict glyphs already use.
       avgDaily: d.avgDaily || 0,
       report: reportPayload,
       projects: this._computeProjectOverview(allDays),
       lifetime: this._lifetimeTotals(), // 2.6: tokens since recording began
+      limits: this._limitsPayload(),    // 2.7: Limits tab
+      ptree: this._projectsPayloadSafe(), // 2.7: Projects tab (project folders); `projects` above is the Vaults tab
       dateFormat: _dateFmt, // 2.6.1: for the dates the dashboard script formats itself (fD)
+      csvFormat: this.plugin.settings.csvFormat === 'excel-eu' ? 'excel-eu' : 'intl', // 2.7
     }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
     return this._dashHtml({
@@ -5090,6 +7091,9 @@ class AnthropicUsageView extends obsidian.ItemView {
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"><\/script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
+/* 2.7 (Björn, 14.12.2026): the Limits tab is short enough to fit a tall window. Without the
+   reserved gutter the scrollbar vanished there and the centred page moved a few pixels right. */
+html{scrollbar-gutter:stable}
 body{background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:13px;line-height:1.5}
 .dash{max-width:1100px;margin:0 auto;padding:28px 20px 48px}
 header{margin-bottom:20px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -5224,6 +7228,97 @@ tr:hover td{background:rgba(255,255,255,.03)}
 .proj-other-row td{color:#64748b;font-style:italic}
 @media(max-width:900px){.kpi-row{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:700px){.cards{grid-template-columns:1fr 1fr}.crow{grid-template-columns:1fr}.cache-cards{grid-template-columns:1fr}.kpi-row{grid-template-columns:1fr}.lifetime-cards{grid-template-columns:1fr 1fr}}
+/* Limits tab (2.7). Own lm- prefix so nothing collides with the Dashboard tab's classes.
+   Colours are the sidebar ring bands: good under 80 %, warn 80 to 99 %, crit at the limit. */
+.lm-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.lm-seg{display:flex;gap:4px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:2px}
+.lm-seg button,.lm-nav button{background:none;border:none;color:#94a3b8;font-size:11px;font-weight:600;padding:5px 11px;border-radius:4px;cursor:pointer;font-family:inherit}
+.lm-seg button.on{background:#334155;color:#f1f5f9}
+.lm-nav{display:flex;align-items:center;gap:6px}
+.lm-nav button{background:#1e293b;border:1px solid #334155}
+.lm-nav button:disabled{opacity:.35;cursor:default}
+#lmRange{font-size:12px;font-weight:600;color:#f1f5f9;min-width:200px;text-align:center}
+.lm-answer{background:#1e293b;border:1px solid #334155;border-left:4px solid #6B7280;border-radius:10px;padding:16px 20px;margin-bottom:12px}
+.lm-status{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;padding:2px 10px;border-radius:10px;margin-bottom:8px}
+.lm-big{font-size:18px;font-weight:600;color:#f1f5f9;line-height:1.4}
+.lm-small{font-size:12.5px;color:#cbd5e1;margin-top:6px;line-height:1.55}
+.lm-small b{color:#f1f5f9}
+.lm-st-good{background:#0CA30C22;color:#4ade80}.lm-st-warn{background:#FAB21922;color:#FAB219}.lm-st-crit{background:#D03B3B22;color:#f87171}.lm-st-none{background:#6B728033;color:#cbd5e1}
+.lm-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+.lm-kpi{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px 16px}
+.lm-kpi-q{font-size:12px;color:#94a3b8;font-weight:600}
+.lm-kpi-val{font-size:22px;font-weight:700;color:#f1f5f9;font-variant-numeric:tabular-nums;margin-top:2px}
+.lm-kpi-sub{font-size:11px;color:#94a3b8;margin-top:2px}
+.lm-card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px 18px;margin-bottom:16px}
+.lm-card h2{font-size:14px;font-weight:700;color:#f1f5f9;text-transform:none;letter-spacing:0;margin:0}
+.lm-sub{font-size:11px;color:#94a3b8;margin:2px 0 10px}
+.lm-key{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:11px;color:#cbd5e1;margin:0 0 8px}
+.lm-key span{display:inline-flex;align-items:center;gap:5px}
+.lm-key i{display:inline-block;width:14px;height:10px;border-radius:3px}
+.lm-key .lm-dot{width:9px;height:9px;border-radius:50%}
+.lm-key .lm-sep{color:#475569}
+#lmChart{overflow-x:auto}
+#lmChart svg{min-width:760px}
+#lmChart svg text{font-family:inherit}
+details.lm-fold>summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px}
+details.lm-fold>summary::-webkit-details-marker{display:none}
+details.lm-fold>summary h2::before{content:'\\25B8';display:inline-block;width:16px;color:#94a3b8;transition:transform .15s}
+details.lm-fold[open]>summary h2::before{transform:rotate(90deg)}
+details.lm-fold>summary .lm-hint{font-size:11px;color:#94a3b8;font-weight:400}
+details.lm-fold[open]>summary{margin-bottom:10px}
+.lm-btn{background:#334155;border:none;color:#e2e8f0;font-size:11px;font-weight:600;padding:5px 11px;border-radius:5px;cursor:pointer;font-family:inherit}
+.lm-tbl-wrap{max-height:420px;overflow:auto}
+.lm-tbl th{font-size:9.5px;cursor:pointer;white-space:nowrap;padding:6px 8px}
+.lm-tbl td{font-size:11.5px;white-space:nowrap;padding:6px 8px;border-bottom:1px solid #26334a}
+.lm-tbl .num{text-align:right}
+.lm-pill{display:inline-block;font-size:9.5px;font-weight:700;padding:1px 7px;border-radius:10px}
+.lm-src{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.lm-src-box{background:#16233a;border:1px solid #2b3a52;border-radius:8px;padding:12px 14px}
+.lm-src-box h3{font-size:11.5px;color:#f1f5f9;margin-bottom:6px}
+.lm-src-row{display:flex;justify-content:space-between;gap:10px;font-size:11.5px;padding:2px 0;color:#cbd5e1}
+.lm-src-row span:last-child{font-variant-numeric:tabular-nums;color:#f1f5f9}
+.lm-note{font-size:11px;color:#94a3b8;line-height:1.55;margin-top:10px}
+.lm-path{font-family:Consolas,monospace;font-size:10.5px;color:#94a3b8;word-break:break-all}
+.lm-tip{position:fixed;pointer-events:none;background:#0b1220;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:11.5px;color:#e2e8f0;display:none;max-width:310px;z-index:60;line-height:1.5}
+@media(max-width:900px){.lm-kpis{grid-template-columns:1fr}.lm-src{grid-template-columns:1fr}.lm-big{font-size:16px}}
+/* Projects tab (2.7, phase 5). Shares the look of the Limits tab: answer first, three questions,
+   then the tree, the profile of one project and the method folded away. pt- prefix throughout. */
+.pt-tbl{width:100%;border-collapse:collapse;font-size:11.5px;font-variant-numeric:tabular-nums}
+.pt-tbl th{font-size:9.5px;color:#64748b;text-transform:uppercase;letter-spacing:.05em;text-align:left;padding:6px 8px;border-bottom:1px solid #334155;font-weight:600;white-space:nowrap}
+.pt-tbl th .pt-thsub{display:block;font-size:9px;font-weight:400;text-transform:none;letter-spacing:0;color:#64748b;margin-top:1px}
+.pt-tbl th[title]{cursor:help}
+.pt-tbl td{padding:5px 8px;border-bottom:1px solid #26334a;color:#cbd5e1;white-space:nowrap}
+.pt-tbl .num{text-align:right}
+.pt-tbl tr.pt-row{cursor:pointer}
+.pt-tbl tr.pt-row:hover td{background:#22304a}
+.pt-tbl tr.pt-sel td{background:#26385a}
+.pt-tbl tr.pt-r0 td{font-weight:700;color:#f1f5f9}
+.pt-tbl tr.pt-r1 td.pt-name{font-weight:600;color:#f1f5f9}
+.pt-tbl td.pt-name{max-width:330px;overflow:hidden;text-overflow:ellipsis}
+.pt-car{display:inline-block;width:14px;color:#94a3b8}
+.pt-gone{color:#64748b;font-style:italic}
+.pt-mini{font-size:10px;color:#94a3b8;margin-left:6px;font-weight:400}
+.pt-barcell{width:150px}
+.pt-hb{height:8px;background:#26334a;border-radius:4px;overflow:hidden}
+.pt-hb i{display:block;height:100%;background:#3987E5;border-radius:0 4px 4px 0}
+.pt-sep td{padding-top:14px;font-size:9.5px;color:#64748b;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid #334155;cursor:default}
+.pt-wrap{overflow-x:auto}
+.pt-grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.pt-box{background:#16233a;border:1px solid #2b3a52;border-radius:8px;padding:12px 14px;min-width:0}
+.pt-box h3{font-size:11.5px;color:#f1f5f9;margin-bottom:6px}
+.pt-kv{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin:6px 0 14px}
+.pt-kv div{background:#16233a;border:1px solid #2b3a52;border-radius:8px;padding:8px 10px}
+.pt-kv b{display:block;font-size:16px;color:#f1f5f9;font-variant-numeric:tabular-nums}
+.pt-kv span{font-size:10.5px;color:#94a3b8}
+.pt-lst{font-size:11.5px}
+.pt-lst div{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px solid #26334a;color:#cbd5e1}
+.pt-lst div span:last-child{font-variant-numeric:tabular-nums;color:#f1f5f9;white-space:nowrap}
+.pt-lst .lm-path{word-break:normal;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pt-box svg text{font-family:inherit}
+.pt-perwrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pt-range{font-size:11px;color:#94a3b8;display:inline-flex;align-items:center;gap:6px}
+.pt-range input{background:#1e293b;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font:inherit;font-size:11px;padding:4px 6px;color-scheme:dark}
+@media(max-width:900px){.pt-grid2{grid-template-columns:1fr}.pt-kv{grid-template-columns:repeat(2,1fr)}.pt-barcell{width:70px}}
 </style>
 </head>
 <body>
@@ -5250,19 +7345,22 @@ tr:hover td{background:rgba(255,255,255,.03)}
       <div class="tabs">
         <button class="tab-btn active" id="tabBtnDash" onclick="showTab('dash')">Dashboard</button>
         <button class="tab-btn" id="tabBtnReports" onclick="showTab('reports')">Reports</button>
-        <button class="tab-btn" id="tabBtnProjects" onclick="showTab('projects')">Projects</button>
+        <button class="tab-btn" id="tabBtnProjects" onclick="showTab('projects')" title="Your tokens per vault and working folder">Vaults</button>
+        <button class="tab-btn" id="tabBtnPtree" onclick="showTab('ptree')" title="Your tokens per project folder in this vault">Projects</button>
+        <button class="tab-btn" id="tabBtnLimits" onclick="showTab('limits')">Limits</button>
       </div>
       <div class="csv-menu" id="csvMenu">
         <button class="csv-trigger" id="csvTrigger" title="Export data as CSV">CSV Export <span class="csv-caret">▾</span></button>
         <div class="csv-dropdown" id="csvDropdown">
           <div class="csv-hint">Downloads to your browser folder</div>
-          <button data-csv="projects">Projects Overview</button>
+          <button data-csv="projects">Vaults Overview</button>
           <button data-csv="daily">Daily Detail</button>
           <button data-csv="kpis">Key figures</button>
+          <button data-csv="ptree">Project tree</button>
           <div class="csv-sep"></div>
-          <button data-csv="all">All three files</button>
+          <button data-csv="all">All four files</button>
           <div class="csv-sep"></div>
-          <div class="csv-hint csv-hint-alt">For files inside your vault instead, use the CSV button in the Obsidian sidebar.</div>
+          <div class="csv-hint csv-hint-alt">For files inside your vault instead, use the Reports page in the Obsidian sidebar.</div>
         </div>
       </div>
       <select id="periodSel" onchange="applyPeriod(this.value)">
@@ -5309,7 +7407,7 @@ tr:hover td{background:rgba(255,255,255,.03)}
       <tbody id="tRL"></tbody></table>
     </div>
     <div class="cb">
-      <h2>Weekly consumption — billing week <span id="weekWindowNote" class="live-note"></span></h2>
+      <h2>Weekly consumption per billing week <span id="weekWindowNote" class="live-note"></span></h2>
       <canvas id="cWeekly" height="90"></canvas>
     </div>
     <div class="cb">
@@ -5331,7 +7429,65 @@ tr:hover td{background:rgba(255,255,255,.03)}
 
   <div id="paneReports" class="tabpane"></div>
   <div id="paneProjects" class="tabpane"></div>
+
+  <div id="panePtree" class="tabpane">
+    <div class="lm-bar">
+      <div class="pt-perwrap"><div class="lm-seg" id="ptPer"><button data-p="d7">7 days</button><button data-p="d30" class="on">30 days</button><button data-p="all">All</button><button data-p="custom">Custom</button></div>
+      <span class="pt-range" id="ptRange" style="display:none"><input type="date" id="ptFrom" aria-label="from"> to <input type="date" id="ptTo" aria-label="to"></span></div>
+      <div class="lm-seg" id="ptMea"><button data-m="tok" class="on">Tokens</button><button data-m="time">≈ Time with Claude</button></div>
+    </div>
+    <div class="lm-answer" id="ptAnswer"></div>
+    <div class="lm-kpis" id="ptKpis"></div>
+    <div class="lm-card" id="ptTreeCard">
+      <h2>Your projects</h2>
+      <div class="lm-sub">Every folder in your project folder, from the top level down. Each row counts its subfolders too, the tooltip shows what happened directly in it. Click a project for its profile, click ▸ to open a folder.</div>
+      <div class="pt-wrap"><table class="pt-tbl" id="ptTbl"></table></div>
+    </div>
+    <div class="lm-card" id="ptProf"></div>
+    <details class="lm-card lm-fold">
+      <summary><div><h2>How Token Usage assigns your work <span class="lm-hint">from the paths Claude touched, nothing else</span></h2></div></summary>
+      <div class="lm-src"><div class="lm-src-box" id="ptHow"></div><div class="lm-src-box">
+        <h3>What these numbers are</h3>
+        <div class="lm-note" style="margin-top:0">Token Usage looks at the files Claude touches in each step and assigns the step to the deepest folder they share. Written files count before read ones. A step without a file inherits from the step before it. <b>Direct</b> means Claude changed a file of the project in this step or carried on right after such a step, or you linked the project note in your prompt. <b>From context</b> means Claude read in the project, answered before touching a file, or the session works mainly in it. Both count fully for the project.</div>
+        <div class="lm-note"><b>% of total</b> is the share of all tokens (or of all time with Claude) in the selected timeframe, subfolders included. Rows inside each other overlap, so only rows on the same level add up to the row above them. Every value is rounded on its own and can differ by one from a sum.</div>
+        <div class="lm-note"><b>≈ Time with Claude</b> is estimated from the gaps between Claude's responses. Breaks over 15 minutes do not count, and your own time without Claude is missing.</div>
+        <div class="lm-note"><b>Merged:</b> folders you moved are found again by their name, if exactly one folder has it. <b>No longer in vault:</b> paths from the logs that exist nowhere today.</div>
+        <div class="lm-note"><b>Status</b> comes from the note that stands for a project: a note named like its folder inside it, or a note in the folder with <span class="lm-path">type: project</span>. Its <span class="lm-path">status</span> property is shown as it is written.</div>
+        <div class="lm-note" id="ptArchNote"></div>
+        <div class="lm-note">From your vault, only file paths and the frontmatter fields status, type and tu-project are read, never the text of your notes. From the logs, the project tree keeps only paths and token counts. None of your data leaves your computer.</div>
+      </div></div>
+    </details>
+  </div>
+
+  <div id="paneLimits" class="tabpane">
+    <div class="lm-bar">
+      <div class="lm-seg" id="lmSeg"><button data-r="day">Day</button><button data-r="week" class="on">7 days</button><button data-r="month">30 days</button><button data-r="all">All</button></div>
+      <div class="lm-nav"><button id="lmPrev" aria-label="earlier">‹</button><span id="lmRange"></span><button id="lmNext" aria-label="later">›</button></div>
+    </div>
+    <div class="lm-answer" id="lmAnswer"></div>
+    <div class="lm-kpis" id="lmKpis"></div>
+    <div class="lm-card">
+      <h2>Your 5-hour windows</h2>
+      <div class="lm-sub">Each block is one 5h Window, from your first message until it resets. Its colour is the highest reading Anthropic gave for it, the same colours as the rings in the sidebar.</div>
+      <div class="lm-key">
+        <span><i style="background:#0CA30C"></i>under 80 %</span><span><i style="background:#FAB219"></i>80 to 99 %</span><span><i style="background:#D03B3B"></i>limit reached</span><span><i style="background:#6B7280"></i>no reading</span>
+        <span class="lm-sep">|</span><span><span class="lm-dot" style="background:#f1f5f9"></span>reading from Anthropic</span><span><i style="background:#3b82f6;opacity:.45"></i>your tokens per hour</span><span><i style="background:none;border-top:2px dashed #94a3b8;height:0;border-radius:0"></i>This Week</span>
+      </div>
+      <div id="lmChart"></div>
+    </div>
+    <details class="lm-card lm-fold" id="lmTblCard">
+      <summary><div><h2>All windows in this period <span class="lm-hint" id="lmTblCount"></span></h2></div><button class="lm-btn" id="lmCsv">Export CSV</button></summary>
+      <div class="lm-sub">Newest first. Click a column to sort. Readings: first → last.</div>
+      <div class="lm-tbl-wrap"><table class="lm-tbl" id="lmTbl"></table></div>
+    </details>
+    <details class="lm-card lm-fold">
+      <summary><div><h2>Where do these numbers come from? <span class="lm-hint">counted from your logs, read from Anthropic, nothing estimated</span></h2></div></summary>
+      <div class="lm-src" id="lmSrc"></div>
+      <div class="lm-note" id="lmMethod"></div>
+    </details>
+  </div>
 </div>
+<div class="lm-tip" id="lmTip"></div>
 <script>
 var D=${safeJson};
 // 2.5 (security check 27.10.2026): every text that comes out of the logs goes through esc()
@@ -5355,9 +7511,13 @@ function showTab(name){
   document.getElementById('paneDash').classList.toggle('active', name==='dash');
   document.getElementById('paneReports').classList.toggle('active', name==='reports');
   document.getElementById('paneProjects').classList.toggle('active', name==='projects');
+  document.getElementById('paneLimits').classList.toggle('active', name==='limits');
+  document.getElementById('panePtree').classList.toggle('active', name==='ptree');
   document.getElementById('tabBtnDash').classList.toggle('active', name==='dash');
   document.getElementById('tabBtnReports').classList.toggle('active', name==='reports');
   document.getElementById('tabBtnProjects').classList.toggle('active', name==='projects');
+  document.getElementById('tabBtnPtree').classList.toggle('active', name==='ptree');
+  document.getElementById('tabBtnLimits').classList.toggle('active', name==='limits');
 }
 
 function sparklineSvg(values, color, w, h){
@@ -5622,7 +7782,8 @@ function renderWeekBar(){
   vEl.style.color=VERDICT_HEX[ws.verdict];
   var left = ws.remainingDays+' day'+(ws.remainingDays!==1?'s':'')+' left in this billing week';
   var foot = ws.weeklyLimitEst
-    ? ('Forecast '+fN(ws.forecast)+' of the weekly limit the official percentage implies (~'+fN(ws.weeklyLimitEst)+') by '+resetDay+' '+resetAt+' &nbsp;·&nbsp; '+left+'. Each bar is a 24-hour slice of that week, running '+resetAt+' to '+resetAt+' so the seven of them tile the week exactly. Anthropic measures no day at all.')
+    ? ('Forecast '+fN(ws.forecast)+' of the weekly limit the official percentage implies (~'+fN(ws.weeklyLimitEst)+') by '+resetDay+' '+resetAt+' &nbsp;·&nbsp; '+left+'. Each bar is a 24-hour slice of that week, running '+resetAt+' to '+resetAt+' so the seven of them tile the week exactly. Anthropic measures no day at all.'
+      +(ws.cleared?' Your weekly limit was reset early this week: the ~'+fN(ws.cleared)+' tokens used before that are left out of the comparison.':''))
     : ('No official weekly value (needs the feed), so there is nothing to compare against. '+fN(ws.soFar)+' tokens so far this billing week, '+left+'.');
   document.getElementById('weekFoot').innerHTML=foot;
 }
@@ -5650,7 +7811,7 @@ function applyPeriod(nStr){
     + '<div class="card"><div class="cv">'+activeDays+' / '+n+'</div><div class="cl">Active days ('+n+' days)</div></div>'
     + '<div class="card"><div class="cv">'+fN(avgPerActiveDay)+'</div><div class="cl">Avg tokens / active day ('+n+' days)</div></div>';
 
-  document.getElementById('dailyChartTitle').textContent = 'Daily token usage — '+n+' days (by model)';
+  document.getElementById('dailyChartTitle').textContent = 'Daily token usage, '+n+' days (by model)';
   document.getElementById('cacheCardsTitle').innerHTML = 'Cache efficiency &amp; usage patterns <span class="live-note">('+n+' days)</span>';
 
   // Status role (v2.0) — cache efficiency is a verdict, so it uses the status palette, not
@@ -5706,11 +7867,11 @@ function applyPeriod(nStr){
   rc.style.borderColor = r>=8?'#0CA30C':r>=3?'#FAB219':r>=1?'#EC835A':r>0?'#6B7280':'#334155';
   var h='',t='';
   if(!cache.create&&!cache.read){h='No cache data.';t='No cache tokens recorded in the last '+n+' days.';}
-  else if(r>=8){h='Deep focus mode.';t='You work intensely with the same context. Docs, artifacts or long chats are reused heavily — the model reads from cache instead of reprocessing. Efficient and cost-effective.';}
+  else if(r>=8){h='Deep focus mode.';t='You work intensely with the same context. Docs, artifacts or long chats are reused heavily: the model reads from cache instead of reprocessing. Efficient and cost-effective.';}
   else if(r>=3){h='Balanced usage.';t='Focused phases alternate with fresh tasks. You bring new context regularly but also reuse existing material across multiple requests.';}
-  else if(r>=1){h='Exploratory mode.';t='You bring new context frequently — many different projects, short sessions, or frequent topic switches. Cache is created but rarely reused intensively.';}
+  else if(r>=1){h='Exploratory mode.';t='You bring new context frequently: many different projects, short sessions, or frequent topic switches. Cache is created but rarely reused intensively.';}
   else{h='Minimal cache reuse.';t='Almost every request brings fresh context. Highly exploratory or many independent short sessions without repeating the same source material.';}
-  var hint='Cache Write costs 1.25× the input price for a 5-minute cache and 2× for a 1-hour cache (the usual kind for Claude Code on a subscription) — you pay a premium to store the context. Cache Read costs 0.1× (0.05× on Opus 5.5 and Sonnet 5.5) — far cheaper to reuse than reprocess. The Reuse Factor (Read ÷ Write) shows whether your investment in caching is paying off.';
+  var hint='Cache Write costs 1.25× the input price for a 5-minute cache and 2× for a 1-hour cache (the usual kind for Claude Code on a subscription), so you pay a premium to store the context. Cache Read costs 0.1× (0.05× on Opus and Sonnet 5.5 and 5.6), far cheaper to reuse than reprocess. The Reuse Factor (Read ÷ Write) shows whether your investment in caching is paying off.';
   document.getElementById('ccExplain').innerHTML='<strong>'+h+'</strong> '+t+'<div class="hint">'+hint+'</div>';
 
   var cacheChartData={labels:slice.map(function(d){return d.label;}),datasets:[{label:'Cache Write',data:slice.map(function(d){return d.cacheCreate||0;}),borderColor:'#199E70',backgroundColor:'rgba(25,158,112,0.08)',tension:0.35,fill:true,pointRadius:2,pointHoverRadius:4},{label:'Cache Read',data:slice.map(function(d){return d.cacheRead||0;}),borderColor:'#9085E9',backgroundColor:'rgba(144,133,233,0.08)',tension:0.35,fill:true,pointRadius:2,pointHoverRadius:4}]};
@@ -5833,7 +7994,7 @@ function renderReports(){
     html+='<div class="cb report-section"><h2>Models (7 Days)</h2><table><thead><tr><th>Model</th><th>Calls</th><th>%</th><th>Tokens</th></tr></thead><tbody>'+rows7h+'</tbody></table></div>';
   }
   var cacheNote = R.cache.activeInPeriod!==null
-    ? ('<div style="font-size:11px;color:#64748b;line-height:1.6;margin-top:10px">'+R.cache.activeInPeriod+' of '+R.cache.periodDays+' days had activity — the rest were quiet days (weekends, time off) or predate what is archived.</div>')
+    ? ('<div style="font-size:11px;color:#64748b;line-height:1.6;margin-top:10px">'+R.cache.activeInPeriod+' of '+R.cache.periodDays+' days had activity, the rest were quiet days (weekends, time off) or predate what is archived.</div>')
     : '';
   html+='<div class="cb report-section"><h2>Cache Efficiency ('+R.cache.periodDays+' Days)</h2>'
     +simpleTable([['Cache Write',R.cache.write],['Cache Read',R.cache.read],['Reuse Factor (Read/Write)',R.cache.reuse+'x']])
@@ -5901,10 +8062,13 @@ function csvCell(v){
   // 2.5: same formula guard as csvSafeText() on the plugin side (CSV injection, OWASP).
   if (typeof v !== 'number' && /^[=+\\-@\\t\\r]/.test(s) && !/^[-+]?\\d+([.,]\\d+)?%?$/.test(s)) s = "'" + s;
   // RFC 4180: quote if the value holds a delimiter, quote or line break; escape quotes by doubling.
-  return /[",\\n\\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  // 2.7: Excel European (setting "Format" on the Reports page): decimal comma, semicolon.
+  // Numbers are never quoted: the decimal comma of the European format is not its delimiter.
+  if (typeof v === 'number') return (D.csvFormat === 'excel-eu' && Math.floor(v) !== v) ? s.replace('.', ',') : s;
+  return /[",;\\n\\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 function csvFrom(rows){
-  return rows.map(function(r){ return r.map(csvCell).join(','); }).join('\\r\\n');
+  return rows.map(function(r){ return r.map(csvCell).join(D.csvFormat === 'excel-eu' ? ';' : ','); }).join('\\r\\n');
 }
 function csvIso(ts){
   var d = new Date(ts);
@@ -5934,7 +8098,7 @@ function wireCsvMenu(){
   var menu = document.getElementById('csvMenu');
   var trig = document.getElementById('csvTrigger');
   if (!menu || !trig) return;
-  var actions = { projects: exportProjectsCsv, daily: exportDailyCsv, kpis: exportKpisCsv, all: exportAllCsv };
+  var actions = { projects: exportProjectsCsv, daily: exportDailyCsv, kpis: exportKpisCsv, ptree: exportPtreeCsv, all: exportAllCsv };
   trig.onclick = function(e){ e.stopPropagation(); menu.classList.toggle('open'); };
   Array.prototype.forEach.call(menu.querySelectorAll('[data-csv]'), function(b){
     b.onclick = function(e){
@@ -6061,6 +8225,7 @@ function exportAllCsv(){
   exportProjectsCsv();
   setTimeout(exportDailyCsv, 350);
   setTimeout(exportKpisCsv, 700);
+  setTimeout(exportPtreeCsv, 1050);
 }
 
 function projectsOverviewTable(){
@@ -6106,12 +8271,12 @@ function projectsOverviewTable(){
   var subVaults = shown.filter(function(p){ return p.projects && p.projects.length; });
   var anySub = subVaults.length > 0;
   var toggleBar = anySub
-    ? '<label class="proj-toggle"><input type="checkbox" class="proj-subdetail-cb"' + (projSubDetail ? ' checked' : '') + '>Show sub-project detail</label>'
+    ? '<label class="proj-toggle"><input type="checkbox" class="proj-subdetail-cb"' + (projSubDetail ? ' checked' : '') + '>Show sub-folder detail</label>'
     : '';
   var caption = '<p class="proj-detail-note">One row per folder a Claude Code session started in. Your Obsidian vault is one such folder; <strong>Claude Desktop (Agent Mode)</strong> is the desktop app\\'s agent-mode sessions, not a folder'
     + (otherRow ? '; folders below 1% of the total are grouped into <strong>Other</strong>' : '')
     + '.'
-    + (projSubDetail && anySub ? ' With sub-project detail on, a sub-row\\'s Tokens and % are that sub-folder\\'s share of its vault; the other columns apply at vault level only.' : '')
+    + (projSubDetail && anySub ? ' With sub-folder detail on, a sub-row\\'s Tokens and % are that sub-folder\\'s share of its vault; the other columns apply at vault level only.' : '')
     + '</p>';
 
   var head = PROJECT_COLS.map(function(c){
@@ -6193,7 +8358,7 @@ function renderProjects(n){
   var slice = D.allDays.slice(-n);
   var html = '';
 
-  html += '<div class="cb report-section"><h2>Projects Overview</h2>' + projectsOverviewTable() + '</div>';
+  html += '<div class="cb report-section"><h2>Vaults Overview</h2>' + projectsOverviewTable() + '</div>';
 
   // Vault/Root level only (01.09.2026, revised) — deliberately NOT per sub-project/subfolder.
   // day.byRoot[label].total is the root's full daily total; the fine-grained sub-project split
@@ -6202,7 +8367,7 @@ function renderProjects(n){
   // temporarily cd'ing into a subfolder) is not a reliable "effort per topic" signal.
   var labels = dailyLabelsFor(slice);
   if (labels.length) {
-    html += '<div class="cb report-section"><h2>Daily Detail ('+n+' days)</h2><div style="color:#94a3b8;font-size:11px;margin-bottom:8px">Vault level — see the Vault_Token_Usage_Projects.md export for the sub-project breakdown.</div>' + dailyDetailTable(slice, labels) + '</div>';
+    html += '<div class="cb report-section"><h2>Daily Detail ('+n+' days)</h2><div style="color:#94a3b8;font-size:11px;margin-bottom:8px">Vault level. See the Vault_Token_Usage_Projects.md export for the sub-project breakdown.</div>' + dailyDetailTable(slice, labels) + '</div>';
   }
 
   document.getElementById('paneProjects').innerHTML = html;
@@ -6258,11 +8423,475 @@ function renderLifetime(){
   document.getElementById('lifetimeNote').innerHTML=note;
 }
 
+// ── Limits tab (2.7, Björn 09.12. and 14.12.2026: "erkenne ich sofort") ─────────────────────
+// Answer first, then the 5h windows on a timeline, table and data sources folded away. Colours
+// and words as the "Right Now" rings in the sidebar. Every percentage is an official reading with
+// its time; between two readings nothing is filled in. Limit hits are counted per window, since
+// Claude Code often reports the same hit several times inside one window. Data: _limitsPayload().
+// Everything lives inside this function so nothing collides with the Dashboard tab's globals.
+function initLimitsTab(){
+ var LD=D.limits||{tage:[],feedFiles:[]};
+ var H=3600000,DAY=86400000;
+ var BC={good:'#0CA30C',warn:'#FAB219',crit:'#D03B3B',none:'#6B7280'};
+ var WD=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+ function n(v){if(v>=1e9)return(v/1e9).toFixed(2)+' B';if(v>=1e6)return(v/1e6).toFixed(2)+' M';if(v>=1e3)return(v/1e3).toFixed(1)+' K';return String(Math.round(v||0));}
+ function p2(v){return(v<10?'0':'')+v;}
+ function dstr(t){var d=new Date(t);return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate());}
+ function hm(t){var d=new Date(t);return p2(d.getHours())+':'+p2(d.getMinutes());}
+ function dd(t){return WD[new Date(t).getDay()]+' '+fD(t,'short');}
+ function when(t){return dd(t)+' '+hm(t);}
+ function dayTs(s){var a=s.split('-');return new Date(+a[0],a[1]-1,+a[2]).getTime();}
+ function band(p){return p==null?'none':p>=100?'crit':p>=80?'warn':'good';}
+ function wBand(w){return w.hits?'crit':band(w.readings?w.maxPct:null);}
+ function models(w){return Object.keys(w.models||{}).map(esc).join(', ');}
+ var W=[],R=[],HB=[],HIT=[];
+ // Numbers from the archive frontmatter are forced to numbers (or null) before they reach any
+ // innerHTML: an archive file is a plain note anyone can edit (S-4.19, 14.12.2026).
+ function num(v){v=Number(v);return isFinite(v)?v:0;}
+ function pct(v){if(v==null||v==='')return null;v=Number(v);return isFinite(v)?Math.round(v):null;}
+ function okT(v){return isFinite(v);}
+ (LD.tage||[]).forEach(function(t){if(!t.detail||!/^\\d{4}-\\d{2}-\\d{2}$/.test(String(t.date)))return;var d0=dayTs(t.date);
+  (t.windows||[]).forEach(function(w){var s=Date.parse(w.start),e=Date.parse(w.end);if(!okT(s)||!okT(e))return;
+   W.push(Object.assign({},w,{s:s,e:e,input:num(w.input),output:num(w.output),cacheRead:num(w.cacheRead),calls:num(w.calls),hits:num(w.hits),readings:num(w.readings),
+    maxPct:pct(w.maxPct),firstPct:pct(w.firstPct),lastPct:pct(w.lastPct),hitAt:w.hitAt?String(w.hitAt):null,firstAt:String(w.firstAt||''),lastAt:String(w.lastAt||''),
+    earlyReset:w.earlyReset&&okT(Date.parse(w.earlyReset.from))&&okT(Date.parse(w.earlyReset.to))?{f:Date.parse(w.earlyReset.from),t:Date.parse(w.earlyReset.to),before:pct(w.earlyReset.before),after:pct(w.earlyReset.after)}:null,
+    start:String(w.start),end:String(w.end),official:!!w.official}));});
+  (t.readings||[]).forEach(function(r){var tt=Date.parse(r.at);if(!okT(tt))return;R.push(Object.assign({},r,{t:tt,h5:pct(r.h5),wk:pct(r.wk)}));});
+  (t.hits||[]).forEach(function(h){var tt=Date.parse(h.at);if(!okT(tt))return;HIT.push(Object.assign({},h,{t:tt,type:h.type==='weekly'?'weekly':'session'}));});
+  Object.keys(t.hours||{}).forEach(function(h){var b=t.hours[h]||{};if(!(+h>=0&&+h<24))return;HB.push({t:d0+(+h)*H,io:num(b.input)+num(b.output),calls:num(b.calls),cr:num(b.cacheRead)});});});
+ W.sort(function(a,b){return a.s-b.s;});R.sort(function(a,b){return a.t-b.t;});HIT.sort(function(a,b){return a.t-b.t;});
+ var last=dayTs(LD.today||dstr(Date.now()));
+ var firstDet=(LD.tage||[]).filter(function(t){return t.detail;})[0];
+ var firstDetail=firstDet?dayTs(firstDet.date):last;
+ var nowMs=LD.now||Date.now();
+ var st={r:'week',end:last},sortK='s',sortD=-1,curWs=[];
+ var tip=document.getElementById('lmTip');
+ function showTip(ev,html){tip.innerHTML=html;tip.style.display='block';tip.style.left=Math.min(ev.clientX+14,innerWidth-320)+'px';tip.style.top=(ev.clientY+14)+'px';}
+ function hideTip(){tip.style.display='none';}
+ function span(){if(st.r==='day')return 1;if(st.r==='week')return 7;if(st.r==='month')return 30;return Math.round((last-firstDetail)/DAY)+1;}
+ function range(){var k=span();var s=st.r==='all'?firstDetail:dayTs(dstr(st.end-(k-1)*DAY+H*12));return{s:s,e:st.end+DAY,n:k};}
+ function render(){
+  var rg=range();
+  document.getElementById('lmRange').textContent=st.r==='day'?dd(rg.s):dd(rg.s)+'  to  '+dd(rg.e-DAY);
+  document.getElementById('lmPrev').disabled=st.r==='all'||rg.s<=firstDetail;
+  document.getElementById('lmNext').disabled=st.r==='all'||st.end>=last;
+  var ws=W.filter(function(w){return w.s<rg.e&&w.e>rg.s;}),rs=R.filter(function(r){return r.t>=rg.s&&r.t<rg.e;}),
+      hb=HB.filter(function(b){return b.t>=rg.s&&b.t<rg.e;}),hs=HIT.filter(function(h){return h.t>=rg.s&&h.t<rg.e;});
+  answer(ws,rs,hs,rg);kpis(ws,rs,hs);chart(ws,rs,hb,hs,rg);table(ws);sources(ws,rs,rg);
+ }
+ // 1. The answer first, in plain words.
+ function answer(ws,rs,hs,rg){
+  var latest=st.end>=last;
+  var lead=latest?({day:'Today',week:'In the last 7 days',month:'In the last 30 days',all:'Since '+dd(firstDetail)})[st.r]
+   :(st.r==='day'?'On '+dd(rg.s):'From '+dd(rg.s)+' to '+dd(rg.e-DAY));
+  var hitW=ws.filter(function(w){return w.hits;}).length,close=ws.filter(function(w){return !w.hits&&w.readings&&w.maxPct>=80;}).length;
+  var wkH=hs.filter(function(h){return h.type==='weekly';}).length;
+  var b=hitW||wkH?'crit':close?'warn':ws.some(function(w){return w.readings;})?'good':'none';
+  var stTxt={crit:(hitW?'5h limit reached in '+hitW+(hitW===1?' window':' windows'):'')+(hitW&&wkH?', ':'')+(wkH?'weekly limit reached':''),warn:'Close to the limit',good:'Always under 80 %',none:'No readings from Anthropic'}[b];
+  var big=ws.length?lead+': '+ws.length+(ws.length===1?' window, ':' windows, ')+(hitW?(hitW===ws.length&&hitW>1?'all of them':hitW+' of them')+' reached the 5-hour limit.':'none reached the 5-hour limit.')
+   :lead+': no activity, no 5h Window.';
+  var small=[];
+  if(close)small.push(close+(close===1?' window':' windows')+' came close (80 % or more).');
+  if(hs.length){var lh=hs[hs.length-1];small.push('Last limit hit: <b>'+when(lh.t)+'</b>'+(lh.type==='weekly'?' (weekly limit)':'')+'.');}
+  if(wkH)small.push('The weekly limit was reached '+wkH+(wkH===1?' time.':' times.'));
+  var lr=rs.length?rs[rs.length-1]:null;
+  if(lr&&lr.h5!=null)small.push('Latest reading from Anthropic: 5h Window <b>'+lr.h5+' %</b>'+(lr.wk!=null?', This Week <b>'+lr.wk+' %</b>':'')+', as of '+when(lr.t)+'.');
+  else if(!lr)small.push('No reading from Anthropic in this period, so there are no percentages. Tokens are still counted.');
+  if(!W.length&&!R.length)small.push('Limit details are collected from version 3.0 on, for every day the logs of Claude Code still cover. With the daily archive switched on they are kept beyond that.');
+  var el=document.getElementById('lmAnswer');el.style.borderLeftColor=BC[b];
+  el.innerHTML='<div class="lm-status lm-st-'+b+'">'+(b==='crit'?'&#9888; ':b==='good'?'&#10003; ':'')+stTxt+'</div><div class="lm-big">'+big+'</div><div class="lm-small">'+small.join(' ')+'</div>';
+ }
+ function kpis(ws,rs,hs){
+  var hitW=ws.filter(function(w){return w.hits;});
+  // A window that was reset early holds more than one filling (3.0), so it says nothing here.
+  var toHit=hitW.filter(function(w){return !w.earlyReset;}).map(function(w){return w.input+w.output;}).sort(function(a,b){return a-b;});
+  var med=toHit.length?toHit[Math.floor(toHit.length/2)]:null;
+  var maxW=ws.reduce(function(m,w){return Math.max(m,w.input+w.output);},0);
+  var withR=ws.filter(function(w){return w.readings;}).length,lr=rs.length?rs[rs.length-1]:null;
+  var wkN=hs.filter(function(h){return h.type==='weekly';}).length;
+  var k=[['How often did I hit the limit?',hitW.length+(hitW.length===1?' window':' windows'),'of '+ws.length+' reached the 5-hour limit'+(wkN?', weekly limit '+wkN+(wkN===1?' time':' times'):'')],
+   ['How much fits into a window?',med==null?(maxW?'over '+n(maxW):'–'):n(med),med==null?(maxW?'no limit hit, the busiest window had '+n(maxW):'no activity'):'input + output until the limit (middle value of '+toHit.length+(toHit.length===1?' window)':' windows)')],
+   ['How up to date are the readings?',lr?when(lr.t):'none',lr?rs.length+' readings, '+withR+' of '+ws.length+' windows read':'without a feed there are no percentages']];
+  document.getElementById('lmKpis').innerHTML=k.map(function(x){return '<div class="lm-kpi"><div class="lm-kpi-q">'+x[0]+'</div><div class="lm-kpi-val">'+x[1]+'</div><div class="lm-kpi-sub">'+x[2]+'</div></div>';}).join('');
+ }
+ // 2. The timeline: window blocks in the band colour of their highest reading, readings as dots,
+ // This Week dashed, tokens per hour as bars, hits as a clear symbol.
+ function chart(ws,rs,hb,hs,rg){
+  var Wd=1060,Ht=344,L=46,Rm=70,T=68,B=30,pw=Wd-L-Rm,ph=Ht-T-B,LANE=22,LH=24;
+  var x=function(t){return L+(t-rg.s)/(rg.e-rg.s)*pw;},y=function(p){return T+ph-(Math.min(p,105)/100)*ph;};
+  var compact=rg.n>7,dense=rg.n>31;
+  if(compact){var byD={};hb.forEach(function(b){var d=dayTs(dstr(b.t));if(!byD[d])byD[d]={t:d,io:0,calls:0,cr:0,day:1};byD[d].io+=b.io;byD[d].calls+=b.calls;byD[d].cr+=b.cr;});hb=Object.keys(byD).map(function(k){return byD[k];});}
+  var unitW=compact?DAY:H;
+  var maxIO=Math.max.apply(null,hb.map(function(b){return b.io;}).concat([1]));
+  var yb=function(v){return T+ph-v/maxIO*ph*0.9;};
+  var s='<svg width="100%" viewBox="0 0 '+Wd+' '+Ht+'" style="display:block" role="img" aria-label="5-hour windows on a timeline">';
+  s+='<defs><pattern id="lmHatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="5" fill="#9ca3af"/></pattern><clipPath id="lmClip"><rect x="'+L+'" y="0" width="'+pw+'" height="'+Ht+'"/></clipPath></defs>';
+  s+='<text x="'+(L-40)+'" y="'+(LANE+LH/2+4)+'" fill="#94a3b8" font-size="10" font-weight="600">5h</text>';
+  s+='<text x="'+L+'" y="'+(T-6)+'" fill="#94a3b8" font-size="10">Anthropic&#39;s reading</text>';
+  s+='<text x="'+(L+pw)+'" y="'+(T-6)+'" fill="#94a3b8" font-size="10" text-anchor="end">'+(compact?'tokens per day':'tokens per hour')+'</text>';
+  [0,25,50,75,100].forEach(function(p){s+='<line x1="'+L+'" x2="'+(L+pw)+'" y1="'+y(p)+'" y2="'+y(p)+'" stroke="'+(p===100?'#D03B3B88':'#26334a')+'" stroke-dasharray="'+(p===100?'5 3':'')+'"/><text x="'+(L-6)+'" y="'+(y(p)+3)+'" fill="'+(p===100?'#f87171':'#64748b')+'" font-size="9.5" text-anchor="end">'+(p===100?'limit':p+' %')+'</text>';});
+  s+='<text x="'+(L+pw+6)+'" y="'+(T+ph*0.1+3)+'" fill="#64748b" font-size="9.5">'+n(maxIO)+'</text>';
+  var step=rg.n<=1?3*H:rg.n<=7?DAY:rg.n<=31?(rg.n>14?3*DAY:DAY):7*DAY;
+  for(var t=rg.s;t<rg.e;t+=step){var lab=rg.n<=1?hm(t):dd(t);
+   s+='<line x1="'+x(t)+'" x2="'+x(t)+'" y1="'+T+'" y2="'+(T+ph)+'" stroke="#1e2a40"/><text x="'+(x(t)+3)+'" y="'+(Ht-10)+'" fill="#64748b" font-size="9.5">'+lab+'</text>';}
+  s+='<g clip-path="url(#lmClip)">';
+  hb.forEach(function(b){var x0=x(b.t),x1=x(b.t+unitW);s+='<rect class="lm-hb" data-t="'+b.t+'" x="'+x0+'" y="'+yb(b.io)+'" width="'+Math.max(0.6,x1-x0-(x1-x0>4?1:0))+'" height="'+(T+ph-yb(b.io))+'" fill="#3b82f6" fill-opacity=".3"/>';});
+  var newest=ws.length?ws[ws.length-1]:null;
+  ws.forEach(function(w){var x0=Math.max(x(w.s),L),x1=Math.min(x(w.e),L+pw),bd=wBand(w),wd=Math.max(1.5,x1-x0-1.5);
+   var fill=bd==='none'?(w.official?BC.none:'url(#lmHatch)'):BC[bd];
+   s+='<rect class="lm-wb" data-i="'+W.indexOf(w)+'" x="'+x0+'" y="'+LANE+'" width="'+wd+'" height="'+LH+'" rx="4" fill="'+fill+'" fill-opacity="'+(bd==='none'?0.55:0.9)+'"'+(w===newest?' stroke="#f8fafc" stroke-width="2"':'')+'/>';
+   var lbl=w.hits?(wd>38?'limit':wd>17?'!':''):w.readings?(wd>38?w.maxPct+' %':wd>17?String(w.maxPct):''):'';
+   if(lbl)s+='<text x="'+(x0+wd/2)+'" y="'+(LANE+LH/2+4)+'" fill="'+(bd==='warn'?'#1f2937':'#fff')+'" font-size="10.5" font-weight="700" text-anchor="middle" pointer-events="none">'+lbl+'</text>';
+   if(!compact)s+='<line x1="'+x(w.s)+'" x2="'+x(w.s)+'" y1="'+T+'" y2="'+(T+ph)+'" stroke="#334155" stroke-dasharray="2 3"/>';});
+  if(newest){var nx=Math.min(x(newest.e),L+pw);s+='<text x="'+nx+'" y="'+(LANE-6)+'" fill="#f8fafc" font-size="10" font-weight="600" text-anchor="end">'+(newest.e>nowMs?'now':'latest window')+'</text>';}
+  var wk=rs.filter(function(r){return r.wk!=null;});
+  if(wk.length>1){var pts='',prev=null;wk.forEach(function(r){var gap=prev&&r.wkResets!==prev.wkResets;pts+=(gap||!prev?'M':'L')+x(r.t)+' '+y(r.wk)+' ';prev=r;});s+='<path d="'+pts+'" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 3"/>';
+   var lw=wk[wk.length-1];s+='<text x="'+Math.min(x(lw.t)+5,L+pw-70)+'" y="'+(y(lw.wk)-5)+'" fill="#cbd5e1" font-size="10">This Week '+lw.wk+' %</text>';}
+  var g={};rs.forEach(function(r){if(r.h5==null)return;(g[r.h5Resets]=g[r.h5Resets]||[]).push(r);});
+  if(dense)Object.keys(g).forEach(function(k){var a=g[k];var m=a.reduce(function(p,q){return q.h5>p.h5?q:p;});g[k]=[m];});
+  Object.keys(g).forEach(function(k){var a=g[k];if(a.length>1)s+='<polyline points="'+a.map(function(r){return x(r.t)+','+y(r.h5);}).join(' ')+'" fill="none" stroke="#e2e8f0" stroke-opacity=".55" stroke-width="1.6"/>';
+   a.forEach(function(r){s+='<circle class="lm-rd" data-t="'+r.t+'" cx="'+x(r.t)+'" cy="'+y(r.h5)+'" r="'+(dense?2.6:3.8)+'" fill="'+BC[band(r.h5)]+'" stroke="#f8fafc" stroke-width="1.2"/>';});});
+  hs.forEach(function(h){var xx=x(h.t),c=h.type==='weekly'?'#a855f7':BC.crit;
+   if(compact){s+='<rect class="lm-ht" data-t="'+h.t+'" x="'+(xx-1.5)+'" y="'+(LANE+LH+2)+'" width="3" height="6" fill="'+c+'"/>';return;}
+   s+='<line x1="'+xx+'" x2="'+xx+'" y1="'+(LANE+LH)+'" y2="'+(T+ph)+'" stroke="'+c+'" stroke-width="1.6"/>';
+   s+='<g class="lm-ht" data-t="'+h.t+'"><circle cx="'+xx+'" cy="'+(LANE+LH+12)+'" r="8" fill="'+c+'" stroke="#0f172a" stroke-width="1.5"/><text x="'+xx+'" y="'+(LANE+LH+16)+'" fill="#fff" font-size="11" font-weight="800" text-anchor="middle" pointer-events="none">!</text></g>';});
+  s+='</g></svg>';
+  var el=document.getElementById('lmChart');el.innerHTML=s;
+  el.querySelectorAll('.lm-wb').forEach(function(nd){nd.onmousemove=function(ev){var w=W[+nd.dataset.i];
+   var head='<b>5h Window '+dd(w.s)+', '+hm(w.s)+' to '+hm(w.e)+'</b>';
+   var state=w.hits?'<br><span style="color:#f87171">Reached the limit at '+hm(Date.parse(w.hitAt))+'.</span>':w.readings?'<br>Highest reading: <b>'+w.maxPct+' %</b>, '+(w.maxPct>=80?'close to the limit.':'well below the limit.'):'<br>No reading from Anthropic in this window.';
+   var rd=w.readings?'<br>Anthropic said '+w.firstPct+' % at '+hm(Date.parse(w.firstAt))+(w.readings>1?' and '+w.lastPct+' % at '+hm(Date.parse(w.lastAt)):'')+'.':'';
+   if(w.earlyReset)rd+='<br>Reset early between '+hm(w.earlyReset.f)+' and '+hm(w.earlyReset.t)+': the value fell from '+w.earlyReset.before+' % to '+w.earlyReset.after+' %.';
+   var use='<br>You used <b>'+n(w.input+w.output)+'</b> tokens (input + output) in '+w.calls+' responses.';
+   var src='<br><span style="color:#94a3b8">'+(w.official?'Start and reset as Anthropic reported them.':'Start taken from your first message in the logs.')+(models(w)?' Models: '+models(w):'')+'</span>';
+   showTip(ev,head+state+rd+use+src);};nd.onmouseleave=hideTip;});
+  el.querySelectorAll('.lm-rd').forEach(function(nd){nd.onmousemove=function(ev){var r=R.find(function(q){return q.t===+nd.dataset.t;});if(!r)return;showTip(ev,'<b>Anthropic at '+when(r.t)+'</b><br>5h Window: <b>'+r.h5+' %</b>'+(r.h5Resets?', resets at '+hm(Date.parse(r.h5Resets)):'')+(r.wk!=null?'<br>This Week: '+r.wk+' %':'')+'<br><span style="color:#94a3b8">Read by '+(r.source==='poll'?'the scheduled poll':r.source==='statusline'?'the status line':esc(r.source||'?'))+'</span>');};nd.onmouseleave=hideTip;});
+  el.querySelectorAll('.lm-ht').forEach(function(nd){nd.onmousemove=function(ev){var h=HIT.find(function(q){return q.t===+nd.dataset.t;});if(!h)return;showTip(ev,'<b>'+(h.type==='weekly'?'Weekly limit':'5h limit')+' reached</b><br>'+when(h.t)+(h.reset?'<br>Claude Code said: resets '+esc(h.reset):''));};nd.onmouseleave=hideTip;});
+  el.querySelectorAll('.lm-hb').forEach(function(nd){nd.onmousemove=function(ev){var b=hb.find(function(q){return q.t===+nd.dataset.t;});if(!b)return;showTip(ev,'<b>'+dd(b.t)+(b.day?'':', '+hm(b.t)+' to '+hm(b.t+H))+'</b><br>You used '+n(b.io)+' tokens (input + output) in '+b.calls+' responses.<br><span style="color:#94a3b8">Cache read '+n(b.cr)+'</span>');};nd.onmouseleave=hideTip;});
+ }
+ // 3. Table and sources, folded away.
+ function pill(w){var b=wBand(w),t=w.hits?'limit':w.readings?w.maxPct+' %':'no reading';return '<span class="lm-pill" style="background:'+BC[b]+'33;color:'+(b==='none'?'#cbd5e1':BC[b])+'">'+t+'</span>';}
+ var COLS=[['s','Opened',function(w){return dd(w.s)+' '+hm(w.s);}],['e','Resets',function(w){return hm(w.e);}],['maxPct','Highest',pill],
+  ['io','Input + output',function(w){return n(w.input+w.output);},1],['cacheRead','Cache read',function(w){return n(w.cacheRead);},1],['calls','Responses',function(w){return w.calls;},1],
+  ['models','Models',models],['readings','Readings',function(w){return w.readings?w.firstPct+' % → '+w.lastPct+' %':'–';},1],
+  ['hits','Limit hit',function(w){return w.hits?hm(Date.parse(w.hitAt)):'';}],['official','Times',function(w){return w.official?'Anthropic':'from logs';}]];
+ function table(ws){curWs=ws;document.getElementById('lmTblCount').textContent='('+ws.length+')';
+  var v=function(w,k){return k==='io'?w.input+w.output:k==='maxPct'?(w.hits?101:w.readings?w.maxPct:-1):k==='readings'?(w.lastPct||-1):k==='hits'?(w.hits||0):k==='models'?Object.keys(w.models||{}).join():w[k];};
+  var a=ws.slice().sort(function(p,q){var A=v(p,sortK),B=v(q,sortK);return(A>B?1:A<B?-1:0)*sortD;});
+  var h='<tr>'+COLS.map(function(c){return '<th class="'+(c[3]?'num':'')+'" data-k="'+c[0]+'">'+c[1]+(sortK===c[0]?(sortD<0?' ↓':' ↑'):'')+'</th>';}).join('')+'</tr>';
+  h+=a.map(function(w){return '<tr>'+COLS.map(function(c){return '<td class="'+(c[3]?'num':'')+'">'+c[2](w)+'</td>';}).join('')+'</tr>';}).join('');
+  if(!a.length)h+='<tr><td colspan="10" style="color:#64748b">No 5h Window in this period.</td></tr>';
+  var tb=document.getElementById('lmTbl');tb.innerHTML=h;tb.querySelectorAll('th').forEach(function(th){th.onclick=function(){if(sortK===th.dataset.k)sortD=-sortD;else{sortK=th.dataset.k;sortD=-1;}table(curWs);};});}
+ function sources(ws,rs,rg){
+  var days=(LD.tage||[]).filter(function(t){var d=dayTs(t.date);return d>=rg.s&&d<rg.e&&(t.calls>0||t.detail);}),det=days.filter(function(t){return t.detail;}),no=days.filter(function(t){return !t.detail;});
+  var off=ws.filter(function(w){return w.official;}).length,unread=ws.filter(function(w){return !w.readings;}).length;
+  var src={};rs.forEach(function(r){var k=r.source||'unknown';src[k]=(src[k]||0)+1;});
+  var gaps=0;for(var i=1;i<rs.length;i++){var a=rs[i-1],b=rs[i];var ha=new Date(a.t).getHours();if(b.t-a.t>2*H&&ha>=7&&ha<22)gaps++;}
+  var row=function(a,b){return '<div class="lm-src-row"><span>'+a+'</span><span>'+b+'</span></div>';};
+  document.getElementById('lmSrc').innerHTML=
+   '<div class="lm-src-box"><h3>Counted from your logs</h3>'+row('Days in this period',days.length)+row('… with hourly and window detail',det.length)+row('… totals only',no.length)+row('5h Windows',ws.length)+row('… start taken from your logs',ws.length-off)+'<div class="lm-note">Days since '+esc(LD.liveFrom||'')+' come from the live logs, older days from the daily archive. Claude Code deletes its logs after <i>cleanupPeriodDays</i>; days archived before version 3.0, or after their logs were gone, keep their totals but have no hours or windows.'+(LD.archiveOn===false?' The daily archive is switched off, so nothing is kept beyond the logs.':'')+'</div></div>'+
+   '<div class="lm-src-box"><h3>Read from Anthropic</h3>'+row('Official readings',rs.length)+Object.keys(src).map(function(k){return row('… from '+(k==='poll'?'the scheduled poll':k==='statusline'?'the status line':esc(k)),src[k]);}).join('')+row('Windows without any reading',unread)+row('Gaps over 2 h between readings (07–22 h)',gaps)+'<div class="lm-note">Readings come from the feed (status line or scheduled poll, see the help page). With the daily archive on, a copy of every line is kept in your vault, one file per month and device.</div></div>';
+  document.getElementById('lmMethod').innerHTML='<b>Files</b><br><span class="lm-path">'+esc(LD.archiv||'')+'/YYYY-MM-DD.md</span>: one file per day, the fields <span class="lm-path">hours</span>, <span class="lm-path">windows5h</span>, <span class="lm-path">limitHits</span>, <span class="lm-path">limitReadings</span>'+
+   ((LD.feedFiles||[]).length?'<br>'+LD.feedFiles.map(function(f){return '<span class="lm-path">'+esc(LD.archiv)+'/Limits/'+esc(f.name)+'</span> ('+f.kb+' KB)';}).join('<br>'):'')+
+   '<br><br><b>What is what.</b> Percentages are Anthropic&#39;s, each with the time it was read; between two readings nothing is filled in. The colour of a window is its highest reading, a window without a reading stays grey. Tokens are counted from your own logs on this computer. Usage on claude.ai, your phone or another computer counts towards the same limit but is not in these logs.'+
+   (no.length?'<br><br><b>Days without detail in this period:</b> '+no.map(function(t){return esc(t.date);}).join(', '):'');
+ }
+ document.querySelectorAll('#lmSeg button').forEach(function(b){b.onclick=function(){document.querySelectorAll('#lmSeg button').forEach(function(x){x.classList.toggle('on',x===b);});st.r=b.dataset.r;st.end=last;render();};});
+ document.getElementById('lmPrev').onclick=function(){st.end-=span()*DAY;render();};
+ document.getElementById('lmNext').onclick=function(){st.end=Math.min(last,st.end+span()*DAY);render();};
+ document.getElementById('lmCsv').onclick=function(ev){ev.preventDefault();ev.stopPropagation();
+  var rows=[['opened','resets','times','input','output','cache_read','responses','models','first_pct','last_pct','max_pct','readings','limit_hit']].concat(curWs.map(function(w){return[w.start,w.end,w.official?'anthropic':'from_logs',w.input,w.output,w.cacheRead,w.calls,Object.keys(w.models||{}).join(' '),w.firstPct==null?'':w.firstPct,w.lastPct==null?'':w.lastPct,w.maxPct==null?'':w.maxPct,w.readings||0,w.hitAt||''];}));
+  // Same path as every other CSV of the dashboard (formula guard, RFC 4180 quoting, BOM). The first
+  // build joined the cells raw (fixed 14.12.2026, found while checking S-4.19).
+  downloadCsv(csvName('limits'),rows);};
+ render();
+}
+
+// ── Projects tab (2.7, phase 5, mockup approved by Björn 17.12.2026) ──────────────────
+// D.ptree from _projectsPayload(): per node k (vault-relative path, or #cross, #none,
+// #tu:<name>) and period p.d7/d30/all, o = directly in it, t = with subfolders, each
+// [tokens, seconds, responses, sure tokens, merged tokens, sessions, days, first, last].
+// Every path, status and model name goes through esc(), every number through Number().
+var PT=D.ptree||{roots:[]};
+var ptPer='d30',ptMea='tok',ptSel=null,ptOpen={},ptBy={},ptKids={},ptRoots=[],ptAnc=[],ptCust={from:0,to:0};
+// "Custom": own figures per day and node (PT.daily) summed for the chosen days, totals up the tree
+// like the plugin does (S-7.11). Sessions are counted as a set and only from the logs, like "All".
+function ptZero(){return{tok:0,ms:0,calls:0,sure:0,moved:0,sess:{},sn:0,days:{},dn:0,first:0,last:0};}
+function ptAddAcc(a,r,d){a.tok+=ptNum(r[1]);a.ms+=ptNum(r[2]);a.calls+=ptNum(r[3]);a.sure+=ptNum(r[4]);a.moved+=ptNum(r[5]);(r[6]||[]).forEach(function(s){if(!a.sess[s]){a.sess[s]=1;a.sn++;}});if(!a.days[d]){a.days[d]=1;a.dn++;}if(!a.first||d<a.first)a.first=d;if(d>a.last)a.last=d;}
+function ptPack(a){return[a.tok,Math.round(a.ms/1000),a.calls,a.sure,a.moved,a.sn,a.dn,a.first||null,a.last||null];}
+function ptCustom(){
+  var nodes=PT.nodes||[],acc=nodes.map(function(){return{o:ptZero(),t:ptZero()};});
+  (PT.daily||[]).forEach(function(dd){
+    var d=ptNum(dd[0]);if(d<ptCust.from||d>ptCust.to)return;
+    (dd[1]||[]).forEach(function(r){var i=r[0];if(!nodes[i])return;ptAddAcc(acc[i].o,r,d);(ptAnc[i]||[i]).forEach(function(j){ptAddAcc(acc[j].t,r,d);});});
+  });
+  nodes.forEach(function(n,i){n.p.custom={o:ptPack(acc[i].o),t:ptPack(acc[i].t)};});
+}
+function ptParseDay(v){var a=String(v||'').split('-');if(a.length!==3)return null;var d=new Date(+a[0],+a[1]-1,+a[2]);return isFinite(d.getTime())?d.getTime():null;}
+function ptRangeSet(){
+  var f=ptParseDay(document.getElementById('ptFrom').value),t=ptParseDay(document.getElementById('ptTo').value);
+  if(f===null||t===null)return;
+  if(f>t){var x=f;f=t;t=x;}
+  ptCust.from=f;ptCust.to=t;
+  document.getElementById('ptFrom').value=csvIso(f);document.getElementById('ptTo').value=csvIso(t);
+  ptCustom();ptRender();
+}
+function ptNum(v){v=Number(v);return isFinite(v)?v:0;}
+function ptSpecial(n){return n.kind==='cross'||n.kind==='none'||n.kind==='tu';}
+function ptT(v){v=ptNum(v);return v>=1e6?(v/1e6).toFixed(v>=1e7?1:2)+'M':v>=1e3?Math.round(v/1e3)+'K':String(Math.round(v));}
+function ptH(s){s=ptNum(s);return s>=3600?'≈ '+(s/3600).toFixed(1)+' h':s>0&&s<30?'< 1 min':'≈ '+Math.round(s/60)+' min';}
+function ptPct(a,b){return b?Math.round(ptNum(a)/b*100):0;}
+function ptDay(ts){return fD(ts,'short');}
+function ptHm(ts){var d=new Date(ts);return(d.getHours()<10?'0':'')+d.getHours()+':'+(d.getMinutes()<10?'0':'')+d.getMinutes();}
+function ptLabel(n){if(n.kind==='cross')return'Cross-project';if(n.kind==='none')return'Unassigned';if(n.kind==='tu')return n.k.slice(4)+' (tu-project)';return n.k.slice(n.k.lastIndexOf('/')+1);}
+function ptRootOf(k){for(var i=0;i<ptRoots.length;i++){var r=ptRoots[i];if(k===r||k.indexOf(r+'/')===0)return r;}return null;}
+function ptTop(n){if(ptSpecial(n))return n.k;var r=ptRootOf(n.k);if(!r||r===n.k)return n.k;return r+'/'+n.k.slice(r.length+1).split('/')[0];}
+function ptVal(n,w){var a=n.p[ptPer][w||'t'];return ptMea==='tok'?ptNum(a[0]):ptNum(a[1]);}
+function ptFmt(v){return ptMea==='tok'?ptT(v):ptH(v);}
+var PT_ACTIVE=/^(aktiv|active|actif|attivo|activo|in progress|laufend)$/i;
+function ptRest(n){var l=ptNum(n.p.all.t[8]);if(!l)return null;var d=new Date(l);d.setHours(0,0,0,0);return Math.round((ptNum(PT.today)-d.getTime())/864e5);}
+function ptPill(n){
+  if(!n.st)return'<span class="lm-pill lm-st-none" title="No status. Give the project a note named like its folder inside it, or a note in the folder with type: project, and set its status property.">–</span>';
+  var s=n.st.status||'',r=ptRest(n);
+  if(!s)return'<span class="lm-pill lm-st-none" title="'+esc(n.st.note)+' has no status property">–</span>';
+  if(PT_ACTIVE.test(s)&&r!==null&&r>14)return'<span class="lm-pill lm-st-warn" title="status: '+esc(s)+' in '+esc(n.st.note)+'">'+esc(s)+', resting '+r+' d</span>';
+  return'<span class="lm-pill '+(PT_ACTIVE.test(s)?'lm-st-good':'lm-st-none')+'" title="status in '+esc(n.st.note)+'">'+esc(s)+'</span>';
+}
+function ptTip(ev,html){var t=document.getElementById('lmTip');t.innerHTML=html;t.style.display='block';t.style.left=Math.min(ev.clientX+14,innerWidth-330)+'px';t.style.top=(ev.clientY+14)+'px';}
+function ptTipOff(){document.getElementById('lmTip').style.display='none';}
+function ptTipFor(n){
+  var t=n.p[ptPer].t,o=n.p[ptPer].o;
+  var h='<b>'+esc(ptLabel(n))+'</b>'+(ptSpecial(n)?'':'<br><span class="lm-path">'+esc(n.k)+'</span>');
+  h+='<br>With subfolders: '+ptT(t[0])+' tokens, '+ptH(t[1])+', '+ptNum(t[2])+' responses';
+  if(!ptSpecial(n)&&ptKids[n.k])h+='<br>Directly here: '+ptT(o[0])+' tokens, '+ptH(o[1]);
+  h+='<br>Sure: '+ptPct(t[3],ptNum(t[0]))+' %, estimated: '+(100-ptPct(t[3],ptNum(t[0])))+' %';
+  if(ptNum(t[4]))h+='<br>Merged from moved folders: '+ptPct(t[4],ptNum(t[0]))+' %';
+  if(n.kind==='gone')h+='<br><i>No longer in your vault.</i>';
+  h+='<br><span style="color:#94a3b8">Sessions and days are counted once, they do not add up across rows.</span>';
+  return h;
+}
+function ptHover(el){Array.prototype.forEach.call(el.querySelectorAll('[data-tip]'),function(r){r.onmousemove=function(ev){ptTip(ev,esc(r.getAttribute('data-tip')));};r.onmouseleave=ptTipOff;});}
+function ptMonday(ts){var d=new Date(ts);d.setHours(0,0,0,0);d.setDate(d.getDate()-((d.getDay()+6)%7));return d;}
+
+function initPtreeTab(){
+  var pane=document.getElementById('panePtree');
+  if(PT.failed){
+    pane.innerHTML='<div class="lm-answer"><div class="lm-big">The Projects tab could not be computed this time.</div><div class="lm-small">The other tabs are not affected. The details are in the developer console of Obsidian (Ctrl+Shift+I). Please report it on GitHub.</div></div>';
+    return;
+  }
+  if(!PT.roots||!PT.roots.length){
+    var sug=(PT.suggestion||[]);
+    pane.innerHTML='<div class="lm-answer"><div class="lm-big">Which projects does your work with Claude go into?</div>'
+      +'<div class="lm-small">Set your project folder in the Token Usage settings (Project folder), then open the Dashboard again. Every folder in it becomes a project.'
+      +(sug.length?' Suggested for this vault: <b>'+sug.map(esc).join('</b>, <b>')+'</b>.':'')+'</div></div>';
+    return;
+  }
+  ptRoots=PT.roots.slice();
+  (PT.nodes||[]).forEach(function(n){ptBy[n.k]=n;});
+  (PT.nodes||[]).forEach(function(n){if(ptSpecial(n)||ptRoots.indexOf(n.k)>=0)return;var p=n.k.slice(0,n.k.lastIndexOf('/'));(ptKids[p]=ptKids[p]||[]).push(n);});
+  ptRoots.forEach(function(r){ptOpen[r]=true;});
+  var ix={};(PT.nodes||[]).forEach(function(n,i){ix[n.k]=i;});
+  (PT.nodes||[]).forEach(function(n,i){
+    var a=[i];
+    if(!ptSpecial(n)){var r=ptRootOf(n.k),p=n.k;while(r&&p.length>r.length){p=p.slice(0,p.lastIndexOf('/'));if(ix[p]!==undefined)a.push(ix[p]);}}
+    ptAnc[i]=a;
+  });
+  var fEl=document.getElementById('ptFrom'),tEl=document.getElementById('ptTo');
+  fEl.min=tEl.min=csvIso(ptNum(PT.from)||ptNum(PT.today));fEl.max=tEl.max=csvIso(ptNum(PT.today));
+  fEl.onchange=tEl.onchange=ptRangeSet;
+  document.getElementById('ptPer').onclick=function(ev){
+    var p=ev.target.getAttribute('data-p');if(!p)return;
+    if(p==='custom'&&!ptCust.to){
+      var s=new Date(ptNum(PT.today));s.setDate(s.getDate()-29);
+      ptCust.from=Math.max(s.getTime(),ptNum(PT.from)||0);ptCust.to=ptNum(PT.today);
+      fEl.value=csvIso(ptCust.from);tEl.value=csvIso(ptCust.to);
+    }
+    ptPer=p;
+    document.getElementById('ptRange').style.display=p==='custom'?'':'none';
+    if(p==='custom')ptCustom();
+    ptRender();
+  };
+  document.getElementById('ptMea').onclick=function(ev){var m=ev.target.getAttribute('data-m');if(m){ptMea=m;ptRender();}};
+  var tbl=document.getElementById('ptTbl');
+  tbl.onclick=function(ev){
+    var c=ev.target.closest('.pt-car');
+    if(c&&c.getAttribute('data-o')){var o=c.getAttribute('data-o');if(ptOpen[o])delete ptOpen[o];else ptOpen[o]=true;ptRender();return;}
+    var r=ev.target.closest('tr.pt-row');if(!r)return;
+    var n=ptBy[r.getAttribute('data-k')];if(!n||ptRoots.indexOf(n.k)>=0)return;
+    var top=ptBy[ptTop(n)];
+    if(top){ptSel=top.k;ptRender();document.getElementById('ptProf').scrollIntoView({behavior:'smooth',block:'start'});}
+  };
+  tbl.onmousemove=function(ev){var r=ev.target.closest('tr.pt-row');if(r&&!ev.target.closest('.pt-car')&&ptBy[r.getAttribute('data-k')])ptTip(ev,ptTipFor(ptBy[r.getAttribute('data-k')]));else ptTipOff();};
+  tbl.onmouseleave=ptTipOff;
+  var hw=PT.how||{},tot=0,names={step:'Own file access',inherit:'Inherited from the step before',ahead:'Before the first file access',session:'Main project of the session',linked:'Note linked in the prompt',none:'Unassigned'};
+  Object.keys(names).forEach(function(k){tot+=ptNum(hw[k]);});
+  document.getElementById('ptHow').innerHTML='<h3>How the tokens were assigned (logs still on disk)</h3><div class="lm-sub">All of these count for the project. Direct are file access that changed a file of the project and a linked note, an inherited step keeps the basis of the step before it, reading and everything else is placed from context.</div>'+Object.keys(names).map(function(k){return'<div class="lm-src-row"><span>'+names[k]+'</span><span>'+(tot?(ptNum(hw[k])/tot*100).toFixed(1):'0')+' %</span></div>';}).join('');
+  document.getElementById('ptArchNote').innerHTML=PT.archFrom?'<b>Archive:</b> days from '+esc(fD(PT.archFrom,'full'))+' to '+esc(fD(ptNum(PT.liveFrom)-864e5,'full'))+' come from your Token Usage archive (this device), in every period that reaches back that far. Sessions, models and notes are not kept there, they come from the logs still on disk.':'';
+  ptRender();
+}
+
+function ptRender(){
+  Array.prototype.forEach.call(document.getElementById('ptPer').children,function(b){b.classList.toggle('on',b.getAttribute('data-p')===ptPer);});
+  Array.prototype.forEach.call(document.getElementById('ptMea').children,function(b){b.classList.toggle('on',b.getAttribute('data-m')===ptMea);});
+  var live=function(n){return ptNum(n.p[ptPer].t[2])>0;};
+  var byVal=function(a,b){return ptVal(b)-ptVal(a);};
+  var l1=[];ptRoots.forEach(function(r){(ptKids[r]||[]).forEach(function(n){if(live(n))l1.push(n);});});l1.sort(byVal);
+  var specials=(PT.nodes||[]).filter(function(n){return ptSpecial(n)&&live(n);}).sort(byVal);
+  var rootNodes=ptRoots.map(function(r){return ptBy[r];}).filter(function(n){return n&&live(n);});
+  var sumT=function(i){var s=0;rootNodes.forEach(function(n){s+=ptNum(n.p[ptPer].t[i]);});specials.forEach(function(n){s+=ptNum(n.p[ptPer].t[i]);});return s;};
+  var all=sumT(0),allT=sumT(1),sureAll=sumT(3),totM=ptMea==='tok'?all:allT;
+  var days=ptPer==='d7'?7:ptPer==='d30'?30:ptPer==='custom'?Math.round((ptCust.to-ptCust.from)/864e5)+1:Math.round((ptNum(PT.today)-ptNum(PT.from))/864e5)+1;
+  var perTxt=ptPer==='all'?'the last '+days+' days (everything recorded)':ptPer==='custom'?'the '+days+(days===1?' day':' days')+' from '+esc(fD(ptCust.from,'full'))+' to '+esc(fD(ptCust.to,'full')):'the last '+days+' days';
+  if((!ptSel||!ptBy[ptSel])&&l1.length)ptSel=l1[0].k;
+  var top=l1[0],cum=0,nTwo=0;
+  l1.forEach(function(n){if(cum<totM*2/3){cum+=ptVal(n);nTwo++;}});
+  var resting=[];ptRoots.forEach(function(r){(ptKids[r]||[]).forEach(function(n){if(n.st&&PT_ACTIVE.test(n.st.status||'')&&ptRest(n)>14)resting.push(n);});});
+  document.getElementById('ptAnswer').innerHTML=top
+    ?'<div class="lm-big">In '+perTxt+', most of your work with Claude went into <b>'+esc(ptLabel(top))+'</b>: '+ptPct(ptVal(top),totM)+' % of the '+(ptMea==='tok'?'tokens':'estimated time')+'.</div>'
+      +'<div class="lm-small">'+(nTwo===1?'This one project takes':nTwo+' projects take')+' two thirds. '+(resting.length?'<b>'+resting.length+'</b> marked active '+(resting.length>1?'have':'has')+' been resting for more than 14 days: '+resting.map(function(n){return esc(ptLabel(n))+' ('+ptRest(n)+' d)';}).join(', ')+'.':'No project marked active has been resting for more than 14 days.')+'</div>'
+    :'<div class="lm-big">No work in your project folder in '+perTxt+'.</div>';
+  var un=0;specials.forEach(function(n){if(n.kind!=='tu')un+=ptNum(n.p[ptPer].t[0]);});
+  // 3.0 (Björn, 18.12.2026): "How sure is the split? 36 % sure" read like "64 % unsure". Everything that
+  // moves a project counts for it, research and discussion as much as writing. So the tile now leads with
+  // the share placed in a project and names what the placement rests on: direct (a file of the project
+  // changed in this step or carried on from such a step, or the project's note linked in the prompt),
+  // from context (reading, text before the first file access, main project of the session) and open
+  // (cross-project or unassigned). The three parts always add up to 100.
+  var direct=0;rootNodes.forEach(function(n){direct+=ptNum(n.p[ptPer].t[3]);});specials.forEach(function(n){if(n.kind==='tu')direct+=ptNum(n.p[ptPer].t[3]);});
+  var pOpen=ptPct(un,all),pIn=all?100-pOpen:0,pDir=Math.min(pIn,ptPct(direct,all)),pCtx=pIn-pDir;
+  var basisTip='Everything that moves a project counts for it: research, reading, discussing and writing alike. Direct: Claude changed a file of the project in this step or carried on right after such a step, or you linked the project note in your prompt. From context: Claude read in the project, answered before touching a file, or the session works mainly in this project. Open: steps in several projects at once or without a file in your project folder.';
+  document.getElementById('ptKpis').innerHTML=[
+    ['How many projects did I work on?',String(l1.length),top?'Biggest: '+esc(ptLabel(top)):''],
+    ['How long did I work with Claude?',ptH(allT),'estimated from the gaps between responses'],
+    ['What is the split based on?',pIn+' % in projects',pDir+' % direct · '+pCtx+' % from context · '+pOpen+' % open',basisTip]
+  ].map(function(x){return'<div class="lm-kpi"'+(x[3]?' title="'+esc(x[3])+'"':'')+'><div class="lm-kpi-q">'+x[0]+'</div><div class="lm-kpi-val">'+x[1]+'</div><div class="lm-kpi-sub">'+x[2]+'</div></div>';}).join('');
+  var max=1;l1.concat(specials).forEach(function(n){max=Math.max(max,ptVal(n));});
+  var h='<tr><th>Project</th><th class="pt-barcell"></th><th class="num">'+(ptMea==='tok'?'Tokens':'≈ Time')+'</th><th class="num" title="Share of all '+(ptMea==='tok'?'tokens':'time with Claude')+' in the selected timeframe, subfolders included. Rows inside each other overlap, so only rows on the same level add up to the row above them.">% of total<span class="pt-thsub">within selected timeframe</span></th><th class="num">Sessions</th><th class="num">Days</th><th class="num">Last</th><th>Status</th></tr>';
+  function rowH(n,depth){
+    var t=n.p[ptPer].t,ch=(ptKids[n.k]||[]).filter(live);
+    var car=ch.length?'<span class="pt-car" data-o="'+esc(n.k)+'">'+(ptOpen[n.k]?'▾':'▸')+'</span>':'<span class="pt-car"></span>';
+    var est=100-ptPct(t[3],ptNum(t[0])),mg=ptPct(t[4],ptNum(t[0]));
+    var extra=(n.kind==='gone'?'<span class="pt-mini">no longer in vault</span>':'')+(mg>=1&&depth>0?'<span class="pt-mini" title="contains moved folders, found again by name">↪ '+mg+' % merged</span>':'');
+    var r='<tr class="pt-row pt-r'+Math.min(depth,2)+(ptSel===n.k?' pt-sel':'')+'" data-k="'+esc(n.k)+'"><td class="pt-name" style="padding-left:'+(8+depth*16)+'px">'+car
+      +'<span class="'+(n.kind==='gone'?'pt-gone':'')+'">'+esc(depth===0?n.k:ptLabel(n))+'</span>'+extra+'</td>'
+      +'<td class="pt-barcell"><div class="pt-hb"><i style="width:'+(depth===0?100:Math.max(1,ptVal(n)/max*100))+'%"></i></div></td>'
+      +'<td class="num">'+ptFmt(ptVal(n))+'</td><td class="num">'+ptPct(ptVal(n),totM)+' %</td><td class="num">'+ptNum(t[5])+'</td><td class="num">'+ptNum(t[6])+'</td><td class="num">'+(ptNum(t[8])?ptDay(ptNum(t[8])):'')+'</td>'
+      +'<td>'+(depth===1?ptPill(n):'')+(est>=50&&depth>0?' <span class="pt-mini" title="Share of this row placed from context (reading, discussing, the main project of the session) rather than from a direct file change or a linked note. It counts fully for this project.">'+est+' % from context</span>':'')+'</td></tr>';
+    if(ptOpen[n.k])ch.sort(byVal).forEach(function(c){r+=rowH(c,depth+1);});
+    return r;
+  }
+  rootNodes.forEach(function(n){h+=rowH(n,0);});
+  if(specials.length){
+    // 3.0 (Björn, 18.12.2026): the separator carries the open share, the same figure as "open" in the tile.
+    // Its rows are rounded one by one (11 % + 1 % against 13 % open), so the total is shown where it belongs.
+    var unM=0;specials.forEach(function(n){if(n.kind!=='tu')unM+=ptVal(n);});
+    h+='<tr class="pt-sep"><td colspan="3">Outside the tree</td><td class="num" title="Open: steps in several projects at once or without a file in your project folder. Rounded on its own, so it can differ by one from the sum of the rows below.">'+(unM?ptPct(unM,totM)+' % open':'')+'</td><td colspan="4"></td></tr>';
+    specials.forEach(function(n){
+      var t=n.p[ptPer].t;
+      var why=n.kind==='cross'?'Steps that worked in several projects at once':n.kind==='none'?'Steps with no file in your project folder, e.g. a code folder outside the vault':'Notes grouped with tu-project';
+      h+='<tr class="pt-row'+(ptSel===n.k?' pt-sel':'')+'" data-k="'+esc(n.k)+'"><td class="pt-name" title="'+why+'"><span class="pt-car"></span>'+esc(ptLabel(n))+'<span class="pt-mini">'+why+'</span></td><td class="pt-barcell"><div class="pt-hb"><i style="width:'+Math.max(1,ptVal(n)/max*100)+'%;background:#64748b"></i></div></td><td class="num">'+ptFmt(ptVal(n))+'</td><td class="num">'+ptPct(ptVal(n),totM)+' %</td><td class="num">'+ptNum(t[5])+'</td><td class="num">'+ptNum(t[6])+'</td><td class="num">'+(ptNum(t[8])?ptDay(ptNum(t[8])):'')+'</td><td></td></tr>';
+    });
+  }
+  if(!rootNodes.length&&!specials.length)h+='<tr><td colspan="8" style="color:#94a3b8">Nothing recorded in this period.</td></tr>';
+  document.getElementById('ptTbl').innerHTML=h;
+  ptProfile();
+}
+
+function ptProfile(){
+  var el=document.getElementById('ptProf'),n=ptBy[ptSel];
+  if(!n){el.style.display='none';el.innerHTML='';return;}
+  el.style.display='';
+  var t=n.p.all.t,hrs=ptNum(t[1])/3600,sessN=ptNum(n.sessN);
+  el.innerHTML='<h2>'+esc(ptLabel(n))+' '+(n.st?ptPill(n):'')+'</h2><div class="lm-sub">'+(ptSpecial(n)?'':'<span class="lm-path">'+esc(n.k)+'</span> · ')+'Everything recorded, '+esc(ptDay(ptNum(PT.from)))+' to today'+(n.st?' · status from <span class="lm-path">'+esc(n.st.note)+'</span>':'')+'</div>'
+    +'<div class="pt-kv">'+[[ptT(t[0]),'tokens'],[ptH(t[1]),'time with Claude'],[String(sessN),'sessions'+(PT.archFrom?' (logs only)':'')],[String(ptNum(t[6])),'active days'],[hrs>=0.5?'≈ '+ptT(Math.round(ptNum(t[0])/hrs)):'–','tokens per hour'],[(ptNum(t[7])?ptDay(ptNum(t[7])):'')+' – '+(ptNum(t[8])?ptDay(ptNum(t[8])):''),'first and last day']]
+      .map(function(x){return'<div><b>'+x[0]+'</b><span>'+x[1]+'</span></div>';}).join('')+'</div>'
+    +'<div class="pt-grid2"><div class="pt-box"><h3>Per week</h3><div id="ptWk"></div></div><div class="pt-box"><h3>Every day <span class="pt-mini" id="ptHmNote"></span></h3><div id="ptHm"></div></div></div>'
+    +'<div class="pt-grid2" style="margin-top:14px"><div class="pt-box"><h3>Adding up</h3><div id="ptCu"></div></div><div class="pt-box"><h3>Models</h3><div class="pt-lst" id="ptMd"></div></div></div>'
+    +'<div class="pt-grid2" style="margin-top:14px"><div class="pt-box"><h3>Latest sessions <span class="pt-mini">of '+sessN+'</span></h3><div class="pt-lst" id="ptSe"></div></div><div class="pt-box"><h3>Notes Claude wrote most <span class="pt-mini">from the logs still on disk, never stored in the archive</span></h3><div class="pt-lst" id="ptNo"></div></div></div>';
+  var days=(n.days||[]).map(function(d){return[ptNum(d[0]),ptNum(d[1]),ptNum(d[2])];});
+  var wk={};
+  days.forEach(function(d){var k=ptMonday(d[0]).getTime(),v=wk[k]||[0,0];v[0]+=d[1];v[1]+=d[2];wk[k]=v;});
+  // Calendar steps, never 7 x 24 hours: across a clock change the day border would slip (mockup, 17.12.).
+  var weeks=[];
+  for(var w=ptMonday(ptNum(PT.from));w.getTime()<=ptNum(PT.today);w.setDate(w.getDate()+7)){var k=w.getTime(),v=wk[k]||[0,0];weeks.push({x:k,a:v[0],b:v[1]});}
+  ptBars(document.getElementById('ptWk'),weeks.map(function(x){return{x:x.x,v:ptMea==='tok'?x.a:x.b,tip:'Week of '+ptDay(x.x)+': '+ptT(x.a)+' tokens, '+ptH(x.b)};}));
+  ptHeat(document.getElementById('ptHm'),days);
+  var c=0;ptCurve(document.getElementById('ptCu'),days.map(function(d){c+=d[1];return{x:d[0],v:c};}));
+  var mt=0;(n.models||[]).forEach(function(m){mt+=ptNum(m[1]);});
+  document.getElementById('ptMd').innerHTML=(n.models||[]).map(function(m){return'<div><span>'+esc(m[0])+'</span><span>'+ptPct(m[1],mt)+' %</span></div>';}).join('')||'<div><span>–</span></div>';
+  document.getElementById('ptSe').innerHTML=(n.sess||[]).map(function(s){return'<div><span>'+esc(ptDay(ptNum(s[0])))+' '+ptHm(ptNum(s[0]))+' <span class="pt-mini">'+ptNum(s[4])+' responses</span></span><span>'+ptT(s[2])+' · '+ptH(s[3])+'</span></div>';}).join('')||'<div><span>–</span></div>';
+  document.getElementById('ptNo').innerHTML=(n.notes||[]).map(function(x){var p=String(x[0]);return'<div><span class="lm-path" title="'+esc(p)+'">'+esc(p.length>52?'…'+p.slice(-51):p)+'</span><span>'+ptNum(x[1])+(ptNum(x[1])===1?' edit':' edits')+'</span></div>';}).join('')||'<div><span>'+(ptSpecial(n)?'Not shown for rows outside the tree':'No written notes in this project')+'</span></div>';
+}
+var PT_W=470;
+function ptBars(el,pts){
+  var H=130,bw=Math.max(2,(PT_W-40)/Math.max(1,pts.length)-3),max=1,step=Math.max(1,Math.ceil(pts.length/8));
+  pts.forEach(function(p){max=Math.max(max,p.v);});
+  var s='<svg viewBox="0 0 '+PT_W+' '+(H+22)+'" width="100%"><line x1="34" y1="'+H+'" x2="'+PT_W+'" y2="'+H+'" stroke="#475569"/><text x="30" y="12" fill="#64748b" font-size="9" text-anchor="end">'+ptFmt(max)+'</text>';
+  pts.forEach(function(p,i){
+    var x=36+i*(bw+3),h=p.v/max*(H-14);
+    if(h>0)s+='<rect x="'+x+'" y="'+(H-h)+'" width="'+bw+'" height="'+h+'" rx="2" fill="#3987E5"/>';
+    s+='<rect x="'+(x-1)+'" y="0" width="'+(bw+3)+'" height="'+H+'" fill="transparent" data-tip="'+esc(p.tip)+'"/>';
+    if(i%step===0)s+='<text x="'+(x+bw/2)+'" y="'+(H+14)+'" fill="#64748b" font-size="9" text-anchor="middle">'+esc(ptDay(p.x))+'</text>';
+  });
+  el.innerHTML=s+'</svg>';ptHover(el);
+}
+function ptHeat(el,days){
+  var m={};days.forEach(function(d){m[d[0]]=d;});
+  // At most the last 53 weeks, so a long archive keeps readable squares.
+  var from=Math.max(ptNum(PT.from),ptNum(PT.today)-370*864e5),start=ptMonday(from);
+  document.getElementById('ptHmNote').textContent=from>ptNum(PT.from)?'last 53 weeks':'';
+  var vals=days.map(function(d){return ptMea==='tok'?d[1]:d[2];}).sort(function(a,b){return a-b;});
+  var q=function(f){return vals.length?vals[Math.floor((vals.length-1)*f)]:0;};
+  var steps=['#1e3a5f','#2563a8','#3987E5','#7fb3f0','#c7defa'],cs=15,gap=3,col=0,cells='';
+  for(var dd=new Date(start);dd.getTime()<=ptNum(PT.today);dd.setDate(dd.getDate()+1)){
+    var k=dd.getTime(),row=(dd.getDay()+6)%7;
+    if(row===0&&k!==start.getTime())col++;
+    var v=m[k],mv=v?(ptMea==='tok'?v[1]:v[2]):0;
+    var f=!v?'#26334a':mv<=q(0.2)?steps[0]:mv<=q(0.4)?steps[1]:mv<=q(0.6)?steps[2]:mv<=q(0.8)?steps[3]:steps[4];
+    cells+='<rect x="'+(28+col*(cs+gap))+'" y="'+(row*(cs+gap))+'" width="'+cs+'" height="'+cs+'" rx="2" fill="'+f+'" data-tip="'+esc(['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][dd.getDay()]+' '+ptDay(k)+': '+(v?ptT(v[1])+' tokens, '+ptH(v[2]):'nothing'))+'"/>';
+  }
+  var W=Math.max(PT_W,28+(col+1)*(cs+gap));
+  var s='<svg viewBox="0 0 '+W+' 150" width="100%">';
+  ['Mon','','Wed','','Fri','','Sun'].forEach(function(l,i){if(l)s+='<text x="0" y="'+(i*(cs+gap)+10)+'" fill="#64748b" font-size="9">'+l+'</text>';});
+  s+=cells+'<text x="28" y="143" fill="#64748b" font-size="9">less</text>';
+  steps.forEach(function(c,i){s+='<rect x="'+(52+i*14)+'" y="134" width="12" height="12" rx="2" fill="'+c+'"/>';});
+  s+='<text x="'+(52+5*14+4)+'" y="143" fill="#64748b" font-size="9">more</text>';
+  el.innerHTML=s+'</svg>';ptHover(el);
+}
+function ptCurve(el,pts){
+  if(!pts.length){el.innerHTML='';return;}
+  var H=130,x0=ptNum(PT.from),x1=ptNum(PT.today)+864e5,max=Math.max(1,pts[pts.length-1].v);
+  var X=function(t){return 36+(t-x0)/(x1-x0)*(PT_W-44);},Y=function(v){return H-v/max*(H-14);};
+  var s='<svg viewBox="0 0 '+PT_W+' '+(H+22)+'" width="100%"><line x1="34" y1="'+H+'" x2="'+PT_W+'" y2="'+H+'" stroke="#475569"/><text x="30" y="12" fill="#64748b" font-size="9" text-anchor="end">'+ptT(max)+'</text>';
+  var d='M'+X(x0)+' '+H,prev=0;
+  pts.forEach(function(p){d+=' L'+X(p.x)+' '+Y(prev)+' L'+X(p.x)+' '+Y(p.v);prev=p.v;});
+  d+=' L'+X(ptNum(PT.today))+' '+Y(prev);
+  s+='<path d="'+d+'" fill="none" stroke="#3987E5" stroke-width="2"/>';
+  pts.forEach(function(p){s+='<circle cx="'+X(p.x)+'" cy="'+Y(p.v)+'" r="7" fill="transparent" data-tip="'+esc(ptDay(p.x)+': '+ptT(p.v)+' tokens so far')+'"/>';});
+  s+='<text x="36" y="'+(H+14)+'" fill="#64748b" font-size="9">'+esc(ptDay(x0))+'</text><text x="'+PT_W+'" y="'+(H+14)+'" fill="#64748b" font-size="9" text-anchor="end">today</text>';
+  el.innerHTML=s+'</svg>';ptHover(el);
+}
+// CSV of the tree for the period chosen in the tab: one row per node, own and total side by side,
+// raw numbers (tokens, minutes), the share of sure tokens and the status as written.
+function exportPtreeCsv(){
+  var per=ptPer,rows=[['Period','Level','Path','Kind','Tokens with subfolders','Tokens directly here','Minutes with Claude (est.)','Responses','Sessions','Active days','Direct %','Merged %','Last active','Status']];
+  var perName=per==='d7'?'7 days':per==='d30'?'30 days':per==='custom'?csvIso(ptCust.from)+' to '+csvIso(ptCust.to):'all';
+  (PT.nodes||[]).slice().sort(function(a,b){return a.k<b.k?-1:a.k>b.k?1:0;}).forEach(function(n){
+    var t=n.p[per].t,o=n.p[per].o;if(!ptNum(t[2]))return;
+    var r=ptSpecial(n)?null:ptRootOf(n.k);
+    var lvl=r===null?'':(r===n.k?0:n.k.slice(r.length+1).split('/').length);
+    rows.push([perName,lvl,ptSpecial(n)?ptLabel(n):n.k,n.kind,ptNum(t[0]),ptNum(o[0]),Math.round(ptNum(t[1])/60),ptNum(t[2]),ptNum(t[5]),ptNum(t[6]),ptPct(t[3],ptNum(t[0])),ptPct(t[4],ptNum(t[0])),ptNum(t[8])?csvIso(ptNum(t[8])):'',n.st?(n.st.status||''):'']);
+  });
+  downloadCsv(csvName('project-tree'),rows);
+}
+
 renderWeekBar();
 document.getElementById('periodSel').value=String(D.defaultPeriod);
 applyPeriod(D.defaultPeriod);
 renderReports();
 renderLifetime();
+initLimitsTab();
+initPtreeTab();
 wireCsvMenu();
 <\/script>
 </body>
@@ -6338,6 +8967,24 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
           if (l.view instanceof AnthropicUsageView) l.view.refresh();
         });
         refreshUI(); // the weekly reset date in the settings follows the format too
+      }));
+  // ── Sidebar view (2.7, Björn 08.12.2026) ──────────────────────────────────────
+  // Full view stays the default. The small button in the sidebar header switches as well.
+  new obsidian.Setting(containerEl)
+    .setName(t('settingSidebarView'))
+    .setDesc(t('settingSidebarViewDesc'))
+    .addDropdown(dd => dd
+      .addOption('full', t('sidebarFull'))
+      .addOption('mini', t('sidebarMini'))
+      .setValue(plugin.settings.sidebarView === 'mini' ? 'mini' : 'full')
+      .onChange(async v => {
+        plugin.settings.sidebarView = v;
+        await plugin.saveSettings();
+        // The inline settings page lives in the sidebar itself: switching to mini there leaves
+        // the settings page, which is the point of the choice.
+        app.workspace.getLeavesOfType(VIEW_TYPE).forEach(l => {
+          if (l.view instanceof AnthropicUsageView) l.view.render();
+        });
       }));
   // ── Weekly reset calibration (v2.0) ───────────────────────────────────────────
   // A one-off setup step: run /usage in Claude Code, read your own weekly reset, enter it here.
@@ -6419,16 +9066,7 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
   // Order (Björn, 02.10.2026): language, weekly reset, report period, archive, retention,
   // refresh interval — roughly most-decided-once to least-touched, with auto-refresh last
   // because it is the one nobody needs to change. Paths follow in their own block.
-  new obsidian.Setting(containerEl)
-    .setName(t('settingReportPeriod'))
-    .setDesc(t('settingReportPeriodDesc'))
-    .addDropdown(dd => dd
-      .addOption('30', '30 days')
-      .addOption('60', '60 days')
-      .addOption('180', '6 months')
-      .addOption('360', '12 months')
-      .setValue(String(plugin.settings.reportPeriodDays || 30))
-      .onChange(async v => { plugin.settings.reportPeriodDays = parseInt(v, 10); await plugin.saveSettings(); }));
+  // 2.7: the report period moved to the Reports page (Björn, 18.12.2026: move, do not double).
   new obsidian.Setting(containerEl)
     .setName(t('settingArchiveEnabled'))
     .setDesc(t('settingArchiveEnabledDesc'))
@@ -6466,27 +9104,9 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
   // Paths grouped separately at the bottom (Björn, 25.08.2026) — "where files go" is a
   // different kind of decision than "how the plugin behaves", worth its own visual block.
   containerEl.createEl('h3', { text: t('settingPathsHeading') });
-  new obsidian.Setting(containerEl)
-    .setName(t('settingReport'))
-    .setDesc(t('settingReportDesc'))
-    .addText(txt => txt.setPlaceholder('Token Usage Report.md').setValue(plugin.settings.reportPath || 'Token Usage Report.md')
-      .onChange(async v => { if (v.trim()) { plugin.settings.reportPath = v.trim(); await plugin.saveSettings(); } }))
-    .addExtraButton(btn => btn.setIcon('folder-open').setTooltip(t('settingShowInFolder'))
-      .onClick(() => revealInVault(app, plugin.settings.reportPath || 'Token Usage Report.md')));
-  new obsidian.Setting(containerEl)
-    .setName(t('settingVaultReport'))
-    .setDesc(t('settingVaultReportDesc'))
-    .addText(txt => txt.setPlaceholder('Vault_Token_Usage_Projects.md').setValue(plugin.settings.vaultReportPath || 'Vault_Token_Usage_Projects.md')
-      .onChange(async v => { if (v.trim()) { plugin.settings.vaultReportPath = v.trim(); await plugin.saveSettings(); } }))
-    .addExtraButton(btn => btn.setIcon('folder-open').setTooltip(t('settingShowInFolder'))
-      .onClick(() => revealInVault(app, plugin.settings.vaultReportPath || 'Vault_Token_Usage_Projects.md')));
-  new obsidian.Setting(containerEl)
-    .setName(t('settingDash'))
-    .setDesc(t('settingDashDesc'))
-    .addText(txt => txt.setPlaceholder('Token Usage Dashboard.html').setValue(plugin.settings.dashboardPath || 'Token Usage Dashboard.html')
-      .onChange(async v => { if (v.trim()) { plugin.settings.dashboardPath = v.trim(); await plugin.saveSettings(); } }))
-    .addExtraButton(btn => btn.setIcon('folder-open').setTooltip(t('settingShowInFolder'))
-      .onClick(() => revealInVault(app, plugin.settings.dashboardPath || 'Token Usage Dashboard.html')));
+  // 2.7: report, vaults report, dashboard and CSV locations moved to the Reports page, together
+  // with the report period. Archive and project folder stay: they decide what is read and kept.
+  containerEl.createEl('p', { cls: 'au-settings-info au-settings-moved', text: t('settingMovedNote') });
   new obsidian.Setting(containerEl)
     .setName(t('settingArchive'))
     .setDesc(t('settingArchiveDesc'))
@@ -6494,13 +9114,32 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
       .onChange(async v => { if (v.trim()) { plugin.settings.archivePath = v.trim(); await plugin.saveSettings(); } }))
     .addExtraButton(btn => btn.setIcon('folder-open').setTooltip(t('settingShowInFolder'))
       .onClick(() => revealInVault(app, plugin.settings.archivePath || 'Token Usage Archive')));
-  new obsidian.Setting(containerEl)
-    .setName(t('settingCsv'))
-    .setDesc(t('settingCsvDesc'))
-    .addText(txt => txt.setPlaceholder('Token Usage Exports').setValue(plugin.settings.csvPath || 'Token Usage Exports')
-      .onChange(async v => { if (v.trim()) { plugin.settings.csvPath = v.trim(); await plugin.saveSettings(); } }))
-    .addExtraButton(btn => btn.setIcon('folder-open').setTooltip(t('settingShowInFolder'))
-      .onClick(() => revealInVault(app, plugin.settings.csvPath || 'Token Usage Exports')));
+  // ── Project folder (2.7, project tree) ──────────────────────────────────────────
+  // Suggested, never set on its own (Björn, 14.12.2026): while empty, the description names
+  // the suggestion and a button takes it over. Several folders separated by commas.
+  const projNow = (plugin.settings.projectFolders || []).filter(Boolean);
+  let projHint = [];
+  if (!projNow.length) {
+    try {
+      const folders = app.vault.getAllLoadedFiles().filter(f => Array.isArray(f.children) && f.path && f.path !== '/').map(f => f.path);
+      projHint = suggestProjectFolders(folders);
+    } catch (e) { projHint = []; }
+  }
+  const projSetting = new obsidian.Setting(containerEl)
+    .setName(t('settingProjects'))
+    .setDesc(t('settingProjectsDesc') + (projHint.length ? ' ' + t('settingProjectsHint', projHint.join(', ')) : ''))
+    .addText(txt => txt.setPlaceholder(projHint[0] || '').setValue(projNow.join(', '))
+      .onChange(async v => {
+        plugin.settings.projectFolders = v.split(',').map(x => x.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
+        await plugin.saveSettings();
+      }));
+  if (projHint.length) {
+    projSetting.addButton(btn => btn.setButtonText(t('settingProjectsUse')).onClick(async () => {
+      plugin.settings.projectFolders = projHint.slice(0, 1);
+      await plugin.saveSettings();
+      refreshUI();
+    }));
+  }
 
   containerEl.createEl('p', { cls: 'au-settings-info', text: t('settingSource', CLAUDE_DIR) });
 }
@@ -6518,6 +9157,23 @@ class AnthropicUsageSettingTab extends obsidian.PluginSettingTab {
 // with each release that has user-facing highlights worth surfacing (skip pure bugfix
 // releases — see AnthropicUsagePlugin._maybeShowWhatsNew()).
 const WHATS_NEW_HIGHLIGHTS = {
+  '3.0.0': [
+    'Token Usage 3.0 is my thank-you at the end of the year. It started with a question from jeffshurtliff on GitHub: which project did my tokens go into?',
+
+    'Projects: set a project folder in Settings and see your tokens per project, down to the deepest subfolder, in the new Projects tab of the dashboard. Only file paths and three frontmatter fields are read, never the text of your notes.',
+
+    'Reports: dashboard, reports and CSV now have a page of their own in the rail. New there: CSV for Excel with European settings.',
+
+    'Limits: a new dashboard tab shows your 5-hour windows over time, and the daily archive now keeps them.',
+
+    'Compaction now counts. Claude Code writes these summaries to a separate file that I only noticed with version 2.1.346, so your totals may rise a little.',
+
+    'Mini view: only the three rings, for a crowded sidebar.',
+
+    'Fixed: "7 Days" counted eight calendar days, and after a limit reset ahead of time the weekly limit came out far too high. Both were my mistakes.',
+
+    'Renamed: the old Projects tab is now Vaults. Your hotkeys keep working.',
+  ],
   '2.6.1': [
     'New setting: Date format. Numeric dates in the sidebar, the report and the dashboard can now be shown day first (31/12/2026, as before), as ISO 8601 (2026-12-31) or month first (12/31/2026). Day first stays the default, so nothing changes unless you pick another format. Daily archive file names, frontmatter and CSV exports keep their format.',
 
@@ -6616,6 +9272,21 @@ const WHATS_NEW_HIGHLIGHTS = {
   ],
 };
 
+// 3.0 (Björn, 18.12.2026): a test build shows the entry of the release it leads to, so nothing
+// has to be added for a test build and removed again before the release. Test builds are
+// numbered X.99.N (2.99.1 leads to 3.0.0). Not 3.0.0-test.1: Obsidian splits a version at the
+// dots and reads every part as a number, so "3.0.0-test.1" becomes 3,0,0,1, counts as newer than
+// 3.0.0, and the real release would never be offered as an update (checked in Obsidian 1.15.1).
+function releaseVersionOf(version) {
+  const v = String(version || '');
+  const m = /^(\d+)\.99\.\d+$/.exec(v);
+  return m ? `${Number(m[1]) + 1}.0.0` : v;
+}
+function whatsNewFor(version) {
+  const v = String(version || '');
+  return WHATS_NEW_HIGHLIGHTS[v] || WHATS_NEW_HIGHLIGHTS[releaseVersionOf(v)] || null;
+}
+
 // Small free-text note per calendar day (v1.9). Purely local (settings.dailyComments), no
 // connection to any other data path — a personal annotation layer over the activity calendar.
 class DayCommentModal extends obsidian.Modal {
@@ -6661,7 +9332,10 @@ class WhatsNewModal extends obsidian.Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.addClass('au-whats-new-modal');
-    contentEl.createEl('h2', { text: `What's new in Token Usage v${this.version}` });
+    const release = releaseVersionOf(this.version);
+    contentEl.createEl('h2', { text: release === this.version
+      ? `What's new in Token Usage v${this.version}`
+      : `What's new in Token Usage v${release} (test build ${this.version})` });
     const ul = contentEl.createEl('ul', { cls: 'au-whats-new-list' });
     this.entries.forEach(text => ul.createEl('li', { text }));
     const footer = contentEl.createDiv({ cls: 'au-whats-new-footer' });
@@ -6676,6 +9350,14 @@ class AnthropicUsagePlugin extends obsidian.Plugin {
   async onload() {
     const raw = await this.loadData();
     await this.loadSettings(raw);
+    // 2.7 project tree: folders created, renamed or deleted, or a changed tu-project, make the
+    // cached tree stale. Only a counter, nothing is recomputed here.
+    this._vaultGen = 0;
+    const bump = () => { this._vaultGen++; };
+    this.registerEvent(this.app.vault.on('create', bump));
+    this.registerEvent(this.app.vault.on('delete', bump));
+    this.registerEvent(this.app.vault.on('rename', bump));
+    this.registerEvent(this.app.metadataCache.on('changed', bump));
     this.registerView(VIEW_TYPE, leaf => new AnthropicUsageView(leaf, this));
     this.addRibbonIcon('activity', 'Token Usage', () => this.activateView());
     this.addCommand({ id: 'open-token-usage', name: 'Open Token Usage', callback: () => this.activateView() });
@@ -6688,16 +9370,17 @@ class AnthropicUsagePlugin extends obsidian.Plugin {
       callback: () => { const l = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]; if (l?.view instanceof AnthropicUsageView) l.view._generateDashboard(); }
     });
     this.addCommand({
-      id: 'generate-vault-project-report', name: 'Create Vault Token Usage Projects report',
+      id: 'generate-vault-project-report', name: 'Create Token Usage vaults report',
       callback: () => { const l = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]; if (l?.view instanceof AnthropicUsageView) l.view._generateVaultProjectReport(); }
     });
     // CSV export from the plugin side, into the configurable vault folder (02.10.2026).
-    // One command per file plus one for all three, mirroring the Dashboard's export menu.
+    // One command per file plus one for all of them (3.0: four files, with the project tree).
     for (const [id, label, kind] of [
       ['export-csv-all',      'Export all CSV files',          'all'],
-      ['export-csv-projects', 'Export projects CSV',           'projects'],
+      ['export-csv-projects', 'Export vaults CSV',             'projects'],
       ['export-csv-daily',    'Export daily detail CSV',       'daily'],
       ['export-csv-kpis',     'Export key figures CSV',        'kpis'],
+      ['export-csv-ptree',    'Export project tree CSV',       'ptree'],
     ]) {
       this.addCommand({
         id, name: label,
@@ -6712,13 +9395,13 @@ class AnthropicUsagePlugin extends obsidian.Plugin {
       id: 'show-whats-new', name: "Show what's new",
       callback: () => {
         const version = this.manifest.version;
-        const entries = WHATS_NEW_HIGHLIGHTS[version] || ['No highlights recorded for this version.'];
+        const entries = whatsNewFor(version) || ['No highlights recorded for this version.'];
         new WhatsNewModal(this.app, version, entries).open();
       }
     });
     this.addSettingTab(new AnthropicUsageSettingTab(this.app, this));
     this.registerInterval(window.setInterval(
-      () => this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach(l => { if (l.view instanceof AnthropicUsageView) l.view.refresh(); }),
+      () => this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach(l => { if (l.view instanceof AnthropicUsageView) l.view.refresh({ ifChanged: true }); }),
       (this.settings.refreshSeconds || 30) * 1000
     ));
     this._maybeShowWhatsNew(!raw);
@@ -6729,7 +9412,7 @@ class AnthropicUsagePlugin extends obsidian.Plugin {
   // lastSeenVersion is brought up to date so the next real upgrade is detected correctly.
   _maybeShowWhatsNew(isFreshInstall) {
     const version = this.manifest.version;
-    const entries = WHATS_NEW_HIGHLIGHTS[version];
+    const entries = whatsNewFor(version);
     const alreadySeen = this.settings.lastSeenVersion === version;
     if (!isFreshInstall && !alreadySeen && entries && entries.length) {
       this.app.workspace.onLayoutReady(() => new WhatsNewModal(this.app, version, entries).open());

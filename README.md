@@ -6,34 +6,39 @@ Instead of relying on API access or external dashboards, Token Usage reads Claud
 
 **[Full documentation & manual](https://www.langeatn.de/media/token-usage/)** — installation, data sources & transparency, core concepts, settings reference, and an FAQ, all on one searchable page (English, German, French, Spanish, Italian).
 
-> **For power users:** Token Usage tracking is machine-wide by default (see [How It Works](#how-it-works)) — but the **[Vault / Project Breakdown](#vault--project-breakdown)** splits that back down by working directory, so you can see exactly which client, project, or vault consumed how many tokens and when. Export it as a standalone Markdown report to hand to a client as a usage/billing reference.
+> **For power users:** Token Usage tracking is machine-wide by default (see [How It Works](#how-it-works)), but the **[Vault Breakdown](#vault-breakdown)** splits that back down by working directory, and since 3.0 the **[Project Tree](#project-tree)** goes down to every folder Claude worked in inside your vault. So you can see exactly which client, project, or vault consumed how many tokens and when. Export it as a standalone Markdown report or CSV to hand to a client as a usage/billing reference.
 
 ---
 
 ## Features
 
-- **Vault/project breakdown for power users** — see exactly which vault or client project consumed how many tokens and when, exportable as a standalone Markdown report for client billing (see [Vault / Project Breakdown](#vault--project-breakdown))
+- **Project tree** (since 3.0): set a project folder, and every step Claude takes is assigned to the folder it worked in, down to the deepest subfolder. A Projects tab in the dashboard with 7 days, 30 days, All or your own dates, the estimated time with Claude, the status from your project note, and a CSV (see [Project Tree](#project-tree))
+- **Vault breakdown for power users**: see exactly which vault consumed how many tokens and when, exportable as a standalone Markdown report for client billing (see [Vault Breakdown](#vault-breakdown))
+- **Reports page** (since 3.0): dashboard, Markdown report, vaults report and CSV on a page of their own in the sidebar, each explained, with its location in your vault and when it was last created
+- **Limits tab and limit history** (since 3.0): your 5-hour windows on a timeline with official readings and limit hits, and the daily archive keeps them after Claude Code has deleted its logs
+- **Compactions count** (since 3.0): the summaries Claude Code writes when a conversation gets long are requests of their own and are now included in every total
+- **Mini view** (since 3.0): only the three rings, for a sidebar shared with many plugins
 - Live sidebar panel with token breakdown across five time ranges
 - Separate display of all four token types: Input, Output, Cache Write (C.Write), Cache Read (C.Read)
 - Anchored 5-hour window matching how Anthropic actually meters: it opens with your first message and runs exactly five hours; a new one only starts once that span has elapsed, in fixed chained blocks regardless of pauses, and independently of the weekly reset
 - Context sub-labels under each section title — shows scope at a glance ("Anchored window · counts toward rate limit", "Started yesterday · spans multiple days", "Calendar day · since midnight"), by calendar day (since 2.6)
 - Logarithmic scale for minibar widths — keeps all four token types visually proportional even across large magnitude differences
 - Spike warning — amber badge when today's usage is ≥ 2× your personal recent average (window follows your Claude data retention setting)
-- Collapsible sections — all five time-range sections fold individually, state persists across refreshes
+- Collapsible sections — the sections on the Today page fold individually, state persists across refreshes
 - **Percentages only from Anthropic** (since 2.5) — the 5-hour and week rings show a limit percentage only when Anthropic reported it, with the time of the reading (optional feed, see below). Without it you see counted tokens, the time to the reset, and the span at which your 5-hour window has filled up so far
 - **Activity heatmap of your billing week** — one row per calendar day, one cell per two hours, each cell measured against your own usual 2-hour block. Collapsible, with an Active Days panel beside it
 - **Two limits, no invented third** — Anthropic enforces a 5-hour window and a weekly cap. There is no daily limit, so the Today figure is not a quota; it compares you against your own recent average per active day
 - **The weekly reset calibrates itself** — the weekly cap resets at a moment that differs per account. The plugin takes it from the feed or from your own weekly-limit message, follows daylight saving, and says in Settings where the value came from
 - Rate limit tracking — session and weekly limit hits auto-detected from local JSONL files, with the span of your 5-hour hits and a 6-week billing chart in the dashboard
 - Model distribution — usage split by Haiku, Sonnet, Opus, and Fable
-- HTML dashboard with 30-day charts, model donut, top sessions table, cache efficiency analysis, and rate limit history
+- HTML dashboard with charts over up to 12 months, model donut, top sessions table, cache efficiency analysis, and rate limit history
 - Markdown report export directly into your vault
 - Daily archive — compact Markdown summaries written to your vault, so long-term trends survive Claude Code's own 30-day cleanup. Backfills automatically on first install and after any gap, completes days that were cut short, and never lets a day shrink (since 2.6)
 - **All tokens since recording began** (since 2.6) — a dashboard card with the total since the first day the plugin has data for, split by token type, with responses and active days, and an honest note on how far back it can reach
 - Adjustable Claude data retention — read and set `cleanupPeriodDays` directly from Settings, no manual JSON editing
-- **CSV export, two ways** — from the sidebar header into a configurable vault folder, or via the command palette. Three files (projects, daily detail, key figures), RFC 4180 with a UTF-8 BOM so Excel opens them correctly on the first try. The dashboard additionally offers a browser download
+- **CSV export, two ways** — from the Reports page in the sidebar into a configurable vault folder, or via the command palette. Four files (vaults overview, daily detail, key figures, project tree), RFC 4180 with a UTF-8 BOM so Excel opens them correctly on the first try. International format (comma, decimal point) by default, or semicolon with decimal comma for Excel set to a European language (setting on the Reports page). The dashboard additionally offers a browser download
 - **Activity calendar over two months** instead of one, so the start of a month is no longer a nearly empty grid
-- Built-in Help panel with a 21-entry glossary and cost reference, including "What counts toward a limit", "Activity heatmap", "Weekly reset" and "Archive & long-term data"
+- Built-in Help panel with a 24-entry glossary and cost reference, including "What counts toward a limit", "Activity heatmap", "Weekly reset", "Compaction", "Project tree" and "Archive & long-term data"
 - "← Back" button in the header returns from the glossary to the data view
 - Language selection — English, German, French, Italian, and Spanish (community translations welcome)
 - **Date format** (since 2.6.1) — numeric dates day first (31/12/2026, default), ISO 8601 (2026-12-31) or month first (12/31/2026), independent of the language
@@ -54,7 +59,7 @@ Claude Code already stores detailed usage information locally in JSONL session f
 
 Token Usage brings those insights directly into Obsidian, where many users already manage their projects, notes, and knowledge base.
 
-Anthropic doesn't publish its limits in tokens. Up to 2.1, Token Usage estimated them from your own limit hits. Measured against the official percentages, that estimate turned out far too imprecise for the 5-hour window (36 points off on average), because how fast a window fills depends mostly on how much context a session carries, which the local logs cannot tell reliably. So since 2.5 the rule is simple: a percentage for a limit is shown only when it comes from Anthropic, always with the time of the reading. Everything else in the plugin is counted, not estimated.
+Anthropic doesn't publish its limits in tokens. Up to 2.1, Token Usage estimated them from your own limit hits. Measured against the official percentages, that estimate turned out far too imprecise for the 5-hour window (36 points off on average), because how fast a window fills depends mostly on how much context a session carries, which the local logs cannot tell reliably. So since 2.5 the rule is simple: a percentage for a limit is shown only when it comes from Anthropic, always with the time of the reading. Between two readings the week is carried forward from the last official value and labelled as projected. Everything else is counted from your own logs, with one exception since 3.0: the time with Claude in the Projects tab is an estimate and always marked with ≈.
 
 What the plugin can say from your own data is shown as what it is: the span of token counts at which your 5-hour window has filled up so far. It is wide, and that is the point.
 
@@ -77,12 +82,14 @@ Example JSONL entry:
 
 The plugin aggregates all four token fields across sessions and time ranges. All calculations run locally on your device.
 
-A live file watcher picks up new activity as Claude Code writes it: the first response after a quiet spell shows up within a second, and while a session is busy the sidebar refreshes at most every 30 seconds. Each log is parsed once and then only read where it grew, so a refresh stays fast even with a long history (since 2.5.1). A configurable fallback polling interval runs in parallel.
+A live file watcher picks up new activity as Claude Code writes it: the first response after a quiet spell shows up within a second, and while a session is busy the sidebar refreshes at most every 30 seconds. Each log is parsed once and then only read where it grew, so a refresh stays fast even with a long history (since 2.5.1). A configurable fallback polling interval runs in parallel. Since 3.0 the sidebar skips the calculation entirely when nothing has changed.
+
+**Compactions** (since 3.0): when a conversation gets long, Claude Code replaces its history with a summary. Writing that summary is a request of its own, and Anthropic names compaction as one reason usage grows. Claude Code keeps these requests in a separate file next to the session (`subagents/model-calls`). I only noticed that file with Claude Code 2.1.346, and Anthropic says little about it. Token Usage reads it and counts compactions in every total. If its format changes, nothing is counted from it rather than guessed.
 
 **This directory is global, not per-vault.** `~/.claude/projects/` lives in your user profile, outside any Obsidian vault, and contains one subfolder per working directory Claude Code has ever been run in. Token Usage reads all of them and aggregates the totals. This means:
 
-- Switching between Obsidian vaults has no effect on the numbers — the plugin doesn't read anything from the vault itself, so the same totals show up no matter which vault is open.
-- If you use Claude Code in more than one place on this machine (other vaults, plain code repositories, etc.), all of that usage is combined into one number by default. The **Vault / Project Breakdown** below splits that combined number back down per working directory, with no extra setup.
+- Switching between Obsidian vaults has no effect on the numbers: they come from Claude Code's logs, so the same totals show up no matter which vault is open. The only thing the plugin looks at in your vault is the [Project Tree](#project-tree), and there only file paths and the frontmatter fields `status`, `type` and `tu-project`, never the text of your notes.
+- If you use Claude Code in more than one place on this machine (other vaults, plain code repositories, etc.), all of that usage is combined into one number by default. The **Vault Breakdown** below splits that combined number back down per working directory, with no extra setup.
 
 ### What is measured (and what isn't)
 
@@ -99,11 +106,12 @@ Claude Code knows the official rate-limit percentages of your plan, the numbers 
 - the 5-hour ring shows the official percentage from a reading taken in the current window, with its time and the tokens counted since. A reading from an earlier window is not shown
 - the week ring shows the official percentage, and between two readings carries it forward with your counted tokens, labelled "projected". After a weekly reset without a new reading it carries on from 0% with last week's limit, labelled "projected since reset"
 - the 5-hour window starts when the official window starts, even if it was opened outside your logs (claude.ai, another device, another tool), and the weekly reset is taken from the feed to the minute
+- if Anthropic clears your limits ahead of time (as with the free reset over the holidays 2026), the plugin sees the percentage fall while the reset time stays the same, and works out the weekly limit only from what came after (since 3.0)
 
 **Which script you need depends on where you work:**
 
 - **In a terminal:** [`ratelimit-statusline.js`](extras/ratelimit-statusline.js) as your Claude Code status line. Free, and readings come in while you work.
-- **Inside Obsidian or another client without a status line:** [`ratelimit-poll.js`](extras/ratelimit-poll.js), run on a schedule. Recommended since 2.5: every hour with `--only-when-active` (since 2.5.1; we suggested every 30 minutes before), so it asks only while you work and the 5-hour ring shows an official value most of that time. Each run that asks is a tiny real request; at fixed times it opens a 5-hour window if none is open at that moment. On Windows the guide starts it without a console window (since 2.5.1).
+- **Inside Obsidian or another client without a status line:** [`ratelimit-poll.js`](extras/ratelimit-poll.js), run on a schedule. Recommended since 2.5: every hour with `--only-when-active` (since 2.5.1; I suggested every 30 minutes before), so it asks only while you work and the 5-hour ring shows an official value most of that time. Each run that asks is a tiny real request; at fixed times it opens a 5-hour window if none is open at that moment. On Windows the guide starts it without a console window (since 2.5.1).
 
 **You need:** a Pro or Max subscription, **Node.js** (check with `node --version`; Claude Code installed with the native installer does not bring it along), a recent Claude Code version, and for the poll the Claude Code CLI.
 
@@ -113,43 +121,88 @@ Claude Code knows the official rate-limit percentages of your plan, the numbers 
 
 ---
 
-## Vault / Project Breakdown
+## Vault Breakdown
 
-*This is the power-user feature: see exactly which vault or client project consumed how many tokens, and when — exportable for billing.*
+*See exactly which vault consumed how many tokens, and when, exportable for billing. For projects inside a vault, see [Project Tree](#project-tree) below.*
 
 Every JSONL entry Claude Code writes already carries a `cwd` field — the exact working directory the request ran in. Token Usage uses that to break the machine-wide totals (see above) back down by vault, with no extra setup.
 
 **Two levels, shown in different places on purpose:**
 
 - **Vault (root)** — the working directory a session actually started in. This is what the Dashboard and sidebar show: one row per vault, no further breakdown. A single session's `cwd` can drift during the session itself (e.g. a tool call briefly working inside a subfolder) — Token Usage tracks the session's *start* directory as the stable vault anchor, so that drift never splits one vault's usage into multiple rows or misrepresents how many days you actually worked in it.
-- **Project (sub-folder)** — the finer-grained, individual `cwd` values seen within a vault. This level is deliberately **not** shown in the Dashboard (it reflects incidental `cwd` drift, not real per-topic effort, and gets noisy fast) — it only appears in the `Vault_Token_Usage_Projects.md` export's "Project Detail" section, for power users who want to dig further (e.g. pull it into Excel).
+- **Sub-folder** — the finer-grained, individual `cwd` values seen within a vault. This level is deliberately **not** shown in the Dashboard (it reflects incidental `cwd` drift, not real per-topic effort, and gets noisy fast) — it only appears in the `Vault_Token_Usage_Projects.md` export's "Sub-folder Detail" section, for power users who want to dig further (e.g. pull it into Excel).
 
 **Display name:** just the last folder of the path (e.g. `Thats_Me`), not the full path — kept deliberately simple. If you use more than one Claude Code working directory sharing the same folder name, their usage is combined under that shared name.
 
 **Where to see it:**
 
-- **Dashboard → Projects tab** — an overview table (vault, total tokens, % of the whole, active days, first/last active date) plus a day-by-vault detail table that follows the header's period dropdown, same as the rest of the dashboard. Both tables are vault-level only. Click any column header to sort by it (click again to reverse). See [Dashboard](#dashboard) below.
-- **`Vault_Token_Usage_Projects.md` export** — a standalone Markdown report with the same vault-level overview and daily-detail tables, plus an additional "Project Detail" section with the sub-folder breakdown per vault. Written into your vault via the "Create Vault Token Usage Projects report" command (or the path configured in Settings). Handy to hand to a client as a usage/billing reference, separate from your personal `Token Usage Report.md`.
+- **Dashboard → Vaults tab** — an overview table (vault, total tokens, % of the whole, active days, first/last active date) plus a day-by-vault detail table that follows the header's period dropdown, same as the rest of the dashboard. Both tables are vault-level only. Click any column header to sort by it (click again to reverse). See [Dashboard](#dashboard) below.
+- **`Vault_Token_Usage_Projects.md` export** — a standalone Markdown report with the same vault-level overview and daily-detail tables, plus an additional "Sub-folder Detail" section with the sub-folder breakdown per vault. Written into your vault via the "Create Token Usage vaults report" command or the button on the Reports page, at the path set there. Handy to hand to a client as a usage/billing reference, separate from your personal `Token Usage Report.md`.
 
-**History:** the per-vault (and per-project) breakdown is written into the same daily archive files (see [Archive](#archive) below) as a nested `byRoot:` block in the frontmatter, so it survives beyond your Claude data retention window exactly like the rest of the archive — no separate backfill step needed.
+**History:** the per-vault (and per-sub-folder) breakdown is written into the same daily archive files (see [Archive](#archive) below) as a nested `byRoot:` block in the frontmatter, so it survives beyond your Claude data retention window exactly like the rest of the archive, with no separate backfill step needed.
 
 ---
 
-## Screenshot
+## Project Tree
+
+*New in 3.0, started by a question from Jeff Shurtliff in [issue #3](https://github.com/beolatn/TokenUsage/issues/3): which project did my tokens go into?*
+
+A vault shows where Claude Code was started. Inside a vault, the work usually spreads over many projects. The project tree follows it there.
+
+**Setup:** set **Project folder** in Settings (several folders separated by commas). Token Usage suggests one from your vault, one click takes it over. Without a project folder nothing is assigned and nothing project-related is written.
+
+**How steps are assigned:**
+
+- Every subfolder and note in the project folder becomes a node, down to the deepest subfolder. Each node shows its own tokens and the total including its subfolders.
+- Each step Claude takes (one request to the API) goes to the folder it worked in: files written count before files read, and of those the deepest common folder wins. A step without a path, such as answer text, belongs where the step before it did. Before the first file access, the note linked in your prompt decides.
+- Steps that touch several projects at once show as **Cross-project**. Work that cannot be placed shows as **Unassigned**, for example Claude Code started in a code folder outside your vault.
+- Notes outside the project folder join a project with `tu-project: Name` in their frontmatter.
+- Folders you moved or renamed since are found again by their name if exactly one folder of that name exists today, and are marked as merged.
+- Compactions belong to the work they summarised.
+
+**What the split is based on:** everything that moves a project counts for it, research, reading and discussing as much as writing code or text. The Projects tab also says what each placement rests on, in the tile "What is the split based on?":
+
+- **Direct**: Claude changed a file of the project in that step or carried on right after such a step, or you linked the project note in your prompt.
+- **From context**: Claude read in the project, answered before touching a file, or the session works mainly in this project. These steps belong to the project just as fully, only the kind of evidence differs. A row where this is more than half shows "from context".
+- **Open**: steps in several projects at once (Cross-project) or without a file in your project folder (Unassigned).
+
+The direct share follows the way you work. Hands-on work with many changes gives a high share, research and planning a lower one. Both count the same, both are your project.
+
+**% of total** in the table is the share of all tokens (or time) within the selected timeframe, subfolders included. Rows inside each other overlap, so only rows on the same level add up to the row above them. The separator "Outside the tree" shows the open share, the same figure as in the tile.
+
+**Where to see it:**
+
+- **Dashboard → Projects tab**: the tree as a ranking for 7 days, 30 days, All or **Custom** with your own dates, by tokens or by the estimated time with Claude. That time is the sum of the gaps under 15 minutes between log entries, always marked with ≈, because your own work without Claude is not in the logs. The status comes from the project's folder note (a note named like its folder) or from a note in the folder with `type: project`; nothing is guessed from other notes. A click on a project opens its profile with key figures, weeks, calendar, models, latest sessions and the notes written most.
+- **Project tree CSV**: level, path, own and total in separate columns, from the Reports page, the dashboard or the command "Export project tree CSV".
+- **Daily archive**: with a project folder set, every day file keeps the tokens per folder in a `byProject:` block, under a random device ID, so the Projects tab reaches back further than Claude Code keeps its logs.
+
+**What is read:** from your vault only file paths and the frontmatter fields `status`, `type` and `tu-project`, never the text of your notes. In Claude Code's logs the tree looks at the file paths in Claude's tool calls and at the notes you linked in a prompt. It keeps those paths and the token counts, never what you wrote.
+
+**Honest limits:** the tree follows where Claude worked, not what you meant. What should count separately needs its own folder or `tu-project`. Before your logs begin, the Projects tab only has what the archive kept from 3.0 on; sessions, models and notes come from the logs only.
+
+---
+
+## Screenshots
 
 ![Token Usage dashboard](docs/screenshot.png)
 
-*The dashboard in 2.5, with sample data and the optional feed: percentages only from Anthropic, the week projected from the last official value.*
+*The dashboard in 3.0, with sample data and the optional feed: percentages only from Anthropic, the week projected from the last official value.*
+
+![Projects tab with the project tree](docs/screenshot-projects.png)
+
+*The new Projects tab in 3.0, with sample data: tokens per project down to the deepest subfolder, what the split is based on, and % of total within the selected timeframe.*
 
 ---
 
 ## What You See in the Sidebar
 
+The sidebar is organised as an icon rail with five pages: **Today**, **Calendar**, **Analytics**, **Reports** (since 3.0) and **Settings**. The sections below live on the Today page; the 7-day and N-day figures sit on Analytics as KPI tiles with sparklines, where 7 days are today and the six days before (since 3.0, see the changelog) and N is the report period. The header holds only refresh, the mini view switch and help.
+
+**Mini view** (since 3.0): for a sidebar shared with many plugins, the small button in the header (or Settings → Sidebar view) shows only the three rings for the 5-hour window, today and this week, with the same header, rail and footer.
+
 ### Current 5h Window
 
 The current anchored 5-hour window — the period Anthropic actually meters. It opens with your first message and runs exactly five hours; a new window only starts once that span has fully elapsed, chained in fixed five-hour blocks regardless of how much idle time falls in between. This is a real window with a real start time, not a sum of the last five hours — and it is independent of the weekly reset, which runs on its own schedule and does not also start a fresh 5-hour window. Shows Input, Output, C.Write, and C.Read as separate rows; the plugin counts Input and Output against the limit (officially, cache writes count as well, see the 2.1.0 changelog). Sub-label: "Anchored window · counts toward rate limit".
-
-The sidebar is organised as an icon rail with four pages: **Today**, **Calendar**, **Analytics**, and **Settings**. The sections below live on Today; the 7-day and N-day figures sit on Analytics as KPI tiles with sparklines.
 
 ### This Session / Today
 
@@ -180,8 +233,8 @@ Model colours deliberately avoid green, amber, and red. In this plugin those thr
 
 Cache Write (C.Write) and Cache Read (C.Read) are shown as separate rows throughout the sidebar because they have very different cost implications:
 
-- **C.Write** (aqua) — 1.25× the input price for a 5-minute cache, 2× for a 1-hour cache. In our own logs about 90% of the cache writes from Claude Code on a subscription were the 1-hour kind, while subagents wrote 5-minute caches. Hover over a C.Write row to see the split for that period (since 2.1.0).
-- **C.Read** (violet) — 0.1× the input price on most models, 0.05× on Opus 5.5 and Sonnet 5.5, 0.025× on Fable 5.1 (Anthropic pricing page, October 2026).
+- **C.Write** (aqua) — 1.25× the input price for a 5-minute cache, 2× for a 1-hour cache. In my own logs about 90% of the cache writes from Claude Code on a subscription were the 1-hour kind, while subagents wrote 5-minute caches. Hover over a C.Write row to see the split for that period (since 2.1.0).
+- **C.Read** (violet) — 0.1× the input price on most models, 0.05× on Opus and Sonnet 5.5 and 5.6, 0.025× on Fable 5.1 and 5.2 (Anthropic pricing page, December 2026).
 
 Those are cost ratios. For the limits, measurements against the official percentages show that cache writes clearly count toward the 5-hour window and cache reads a little; the 2.0.0 statement that neither counts was wrong (see the 2.1.0 changelog). The plugin's own figures still count input and output only. Thanks to a hint in the Obsidian forum for the 1-hour versus 5-minute distinction.
 
@@ -191,7 +244,7 @@ The ratio C.Read ÷ C.Write is the Reuse Factor. A high value means the same con
 
 ## Dashboard
 
-The dashboard button in the sidebar header generates a self-contained HTML report and opens it in your default browser.
+The "Open dashboard" button on the sidebar's Reports page (or the command "Open Token Usage dashboard") generates a self-contained HTML report and opens it in your default browser.
 
 The dashboard includes:
 
@@ -200,14 +253,16 @@ The dashboard includes:
 - **Cache efficiency section** — line chart with C.Write and C.Read across the full Report period, Reuse Factor card, and a dynamic interpretation of your usage pattern
 - **Model distribution donut** — share of each model family over your live data window (recent days, not the full Report period — the archive stores aggregates, not individual requests)
 - **Request size histogram** — distribution of tokens per individual request, live data window only, same reason
-- **Top sessions table** — the 10 most token-intensive sessions by date and identifier, live data window only, same reason
-- **Projects tab** — token usage broken down by vault/project: an overview (which vault, total tokens, share of the whole, active days, first/last active date) plus a day-by-vault detail table for the selected Report period. See [Vault / Project Breakdown](#vault--project-breakdown) below.
+- **Top sessions table** — the 10 most token-intensive sessions by date and title (the short title Claude Code writes itself), live data window only, same reason
+- **Vaults tab** — token usage broken down by vault: an overview (which vault, total tokens, share of the whole, active days, first/last active date) plus a day-by-vault detail table for the selected Report period. See [Vault Breakdown](#vault-breakdown) above.
+- **Projects tab** (since 3.0) — the project tree as a ranking with 7 days, 30 days, All or Custom, tokens or estimated time with Claude, status and a profile per project. See [Project Tree](#project-tree) above.
+- **Limits tab** (since 3.0) — your 5-hour windows as blocks on a timeline, coloured by the highest official reading, with readings, limit hits, a table and where every figure comes from (counted from your logs or read from Anthropic). An answer in plain words on top, for example "In the last 7 days: 9 windows, 1 of them reached the 5-hour limit". Hits are counted per window, because Claude Code often reports the same hit several times. Days before 3.0 or after their logs were gone carry totals only.
 
 - **Since recording began** (since 2.6) — a card at the end of the dashboard page with all tokens since the first day the plugin has data for: all tokens, counted tokens (input and output), responses, active days, and the four token types, exact numbers on hover. It is not tied to the Report period. The note beside it says how far back it can reach: only as far as Claude Code's logs (`cleanupPeriodDays`) and the daily archive go. Days Claude Code deleted before the archive saw them are missing, as are days with the archive switched off, and two computers writing into the same archive are not added up
 
-- **CSV Export menu** in the header, next to the tabs — downloads the projects overview, the daily detail matrix, or the key figures (since 2.6 including nine rows "... since recording began"). These go to your browser's download folder, because a page opened in a browser cannot choose a target directory. For files written straight into your vault, use the CSV button in the sidebar header instead; the menu says so at the point where you click
+- **CSV Export menu** in the header, next to the tabs — downloads the vaults overview, the daily detail matrix, the key figures (since 2.6 including nine rows "... since recording began") or, since 3.0, the project tree, in the CSV format set on the Reports page. These go to your browser's download folder, because a page opened in a browser cannot choose a target directory. For files written straight into your vault, use the Reports page in the sidebar instead; the menu says so at the point where you click
 
-The dashboard uses Chart.js (loaded once from CDN) and works offline after the first load.
+The dashboard draws its charts with Chart.js. Your browser loads that library from the public CDN jsDelivr when you open the page; none of your usage data is sent with it. Once your browser has cached it, the dashboard also works offline.
 
 ---
 
@@ -224,14 +279,16 @@ The glossary explains:
 - What the anchored 5-hour window represents and why the countdown shows a tilde (~)
 - **What counts toward a limit** — the two real limits, why there is no daily one, what counts (input, output, and cache writes clearly) and why percentages come from Anthropic only
 - **How to read the activity heatmap** — why it spans eight rows, and what the colours compare against
-- **Exporting your data** — the two CSV routes and where each one writes
+- **Exporting your data** — the four CSV files, the two routes, where each one writes, and the format
 - **The weekly reset** — where the plugin takes your reset from and how it follows daylight saving
 - How the three time views (5-hour window, This Session, Today) relate to each other
 - **Your limit hits and the span** — why there is no estimated limit any more
 - How the model colors map to model families
 - How sessions are counted
 - What is and is not measured
-- The archive and long-term data
+- **Compaction** — why the summaries Claude Code writes count, and where they come from (since 3.0)
+- **Project tree** — the project folder, how steps are assigned, and what is read (since 3.0)
+- The archive and long-term data, including the limit history and the device ID (since 3.0)
 - Approximate API cost reference per model — costs, not limits
 
 A link at the bottom of the glossary opens the full documentation page at [langeatn.de/media/token-usage/](https://www.langeatn.de/media/token-usage/) in your browser — installation, data sources & transparency, core concepts, the archive, the dashboard, every setting, pricing, and an FAQ, all on one searchable page. The page is available in English, German, French, Spanish and, since 2.5, Italian, each with the same sections.
@@ -240,17 +297,17 @@ A link at the bottom of the glossary opens the full documentation page at [lange
 
 ## Report
 
-The "Create Token Usage report" command (also available via the document icon in the sidebar header) writes a Markdown report file to your vault. The report covers:
+The "Create Token Usage report" command (also available as "Create report" on the sidebar's Reports page) writes a Markdown report file to your vault. The report covers:
 
 - Last action with all four token types
 - The current 5-hour window
 - Current session and today
-- 7-day summary and a summary over your Report period (30 days, 60 days, 6 months or 12 months, see Settings)
+- 7-day summary and a summary over your Report period (30 days, 60 days, 6 months or 12 months, set on the Reports page)
 - Model distribution over 7 days
 - Cache efficiency over your Report period
 - A 7-day overview, one row per day
 
-The report path is configurable in Settings.
+The report path is set on the Reports page.
 
 ---
 
@@ -265,6 +322,12 @@ On every refresh, the plugin checks all days still available in Claude Code's lo
 Each file is named after the local calendar day it holds (`2026-11-25.md` holds 25 November) and carries the marker `dateBasis: local`. Up to 2.5 the plugin filed every day one day too early in most time zones; on its first start, 2.6 moves existing files to the right day once and tells you how many it moved (see the 2.6.0 changelog).
 
 A past day is written again whenever Claude Code's logs hold more responses for it than the archive, so a day that was cut short (for example because Obsidian was closed before its last refresh) gets completed. It is never written with fewer, so a day never shrinks. For the same reason the archive also counts for days Claude Code still keeps, if it holds more responses than the logs, for example after a conversation was deleted.
+
+**Limit history** (since 3.0): up to 2.6.1 the archive kept only day totals, so once Claude Code deleted its logs, the history of your limits was gone. That was a gap in my archive. Every day file now also keeps the tokens per hour, every 5-hour window that opened that day (start, reset, tokens per model, official readings, hits), every limit hit, every official reading, and cache writes split into 1 hour and 5 minutes, marked with `limitDetail` in the frontmatter and as a readable table below. Past days get these details on the first run as long as their logs are complete; day totals do not change. With the feed, every official reading is also copied unchanged into `Limits/` inside the archive folder, one file per month and computer, append only. With the archive switched off there are no copies either.
+
+**Projects** (since 3.0): with a project folder set, every day file also gets a `byProject:` block with the tokens per folder, see [Project Tree](#project-tree).
+
+**Device ID** (since 3.0): to tell computers apart, the project rows and the copies in `Limits/` carry a random ID of 12 characters from `~/.claude/token-usage-device.json`, never the name of your computer. It lives next to Claude Code's logs and not in the plugin settings, because those sit in the vault and a synced vault would give two computers the same ID. The file is only created when a project folder is set or the feed is copied. Blocks written by other computers stay as they are.
 
 The archive is a record per computer. If two computers write into the same vault, a sync service may leave a second copy of a day (such as `2026-11-05-Laptop.md`); the regular file counts, and for a past day the computer with more responses wins. The plugin does not add two computers together.
 
@@ -299,7 +362,7 @@ After enabling the plugin:
 
 1. Click the activity icon in the left sidebar to open the Token Usage panel.
 2. Use Claude Code normally — the panel updates automatically whenever a new response is recorded.
-3. Click the chart icon in the panel header to open the HTML dashboard.
+3. Open the Reports page in the panel's icon rail and click **Open dashboard** for the HTML dashboard.
 4. Click **?** to toggle the built-in glossary.
 
 No additional setup, API keys, or cloud services required.
@@ -313,11 +376,12 @@ No additional setup, API keys, or cloud services required.
 | Open Token Usage | Opens the sidebar panel |
 | Create Token Usage report | Writes a Markdown report to your vault |
 | Open Token Usage dashboard | Generates and opens the HTML dashboard |
-| Create Vault Token Usage Projects report | Writes the per-vault/project breakdown as a separate Markdown file to your vault |
-| Export all CSV files | Writes all three CSV files into your configured export folder in the vault |
-| Export projects CSV | Writes the per-vault/project overview as CSV |
+| Create Token Usage vaults report | Writes the per-vault breakdown as a separate Markdown file to your vault |
+| Export all CSV files | Writes all four CSV files into your configured export folder in the vault |
+| Export vaults CSV | Writes the per-vault overview as CSV |
 | Export daily detail CSV | Writes the day × vault matrix as CSV |
 | Export key figures CSV | Writes the dashboard key figures as CSV |
+| Export project tree CSV | Writes the project tree (7 days, 30 days, all) as CSV, needs a project folder |
 | Show what's new | Re-opens the highlights popup for the installed version |
 
 ---
@@ -330,8 +394,8 @@ The order below matches the order on the settings page.
 |---|---|---|
 | Language | English | Display language for the plugin UI. Switches immediately without restart. Available: English, Deutsch, Français, Italiano, Español |
 | Date format | Day first | How numeric dates are shown in the sidebar, the settings, the Markdown reports and the dashboard: Day first (31/12/2026), ISO 8601 (2026-12-31) or Month first (12/31/2026). Independent of the language. The report and the dashboard use it the next time they are created. Daily archive file names, frontmatter, CSV exports and times (24 h) stay as they are |
+| Sidebar view | Full view | Full view shows every page. Mini view shows only the three rings (5h window, today, this week), for a sidebar shared with many plugins. The small button in the sidebar header switches too (since 3.0) |
 | Weekly reset | detected automatically | The weekday and hour at which your weekly cap resets. The plugin reads this out of your own session history; the status line says whether the value was detected or set by hand. Only worth touching if detection has nothing to go on yet |
-| Report period | 30 days | How far back the dashboard and report look: 30 days, 60 days, 6 months, or 12 months. Beyond your Claude data retention, filled in from the daily archive |
 | Enable daily archive | On | Automatically writes a daily Markdown summary to your vault. Turn off if you don't want the plugin creating files |
 | Claude data retention (days) | 30 | Reads and writes `cleanupPeriodDays` directly in Claude Code's own settings.json. A backup (.bak) is created automatically before each change |
 | Auto-refresh interval (seconds) | 30 | Fallback polling interval in addition to the live file watcher |
@@ -340,11 +404,19 @@ The order below matches the order on the settings page.
 
 | Setting | Default | Description |
 |---|---|---|
-| Report path | Token Usage Report.md | Vault-relative path for the generated Markdown report |
-| Vault report path | Vault_Token_Usage_Projects.md | Vault-relative path for the per-project/vault usage breakdown, a separate file from the main report |
-| Dashboard path | Token Usage Dashboard.html | Vault-relative path for the generated HTML dashboard |
 | Archive folder in vault | Token Usage Archive | Vault-relative folder for the daily archive files |
-| CSV export folder in vault | Token Usage Exports | Vault-relative folder for CSV files written from the sidebar or the command palette. Does not affect the dashboard's own download, which goes to your browser's download folder |
+| Project folder | empty | Vault-relative folder whose subfolders and notes are your projects, several separated by commas. Token Usage suggests one from your vault ("Use suggestion"). Empty: no project tree (since 3.0) |
+
+**On the Reports page** (since 3.0; these used to be on the settings page)
+
+| Setting | Default | Description |
+|---|---|---|
+| Report period | 30 days | How far back the dashboard and the reports look: 30 days, 60 days, 6 months, or 12 months. Also sets the longer tile group on Analytics. Beyond your Claude data retention, filled in from the daily archive |
+| Dashboard file | Token Usage Dashboard.html | Vault-relative path for the generated HTML dashboard |
+| Report file | Token Usage Report.md | Vault-relative path for the generated Markdown report |
+| Vaults report file | Vault_Token_Usage_Projects.md | Vault-relative path for the per-vault breakdown, a separate file from the main report |
+| CSV folder | Token Usage Exports | Vault-relative folder for CSV files written from the Reports page or the command palette. Does not affect the dashboard's own downloads, which go to your browser's download folder |
+| CSV format | International | International (comma, decimal point) or Excel European (semicolon, decimal comma). Applies to the Reports page, the commands and the dashboard's downloads |
 
 ---
 
@@ -352,13 +424,19 @@ The order below matches the order on the settings page.
 
 Token Usage is built with a local-first philosophy.
 
-- No data is sent to external services
+- None of your usage data is sent to external services
 - No telemetry
 - No API keys required
 - No cloud processing
 - All calculations are performed locally on your device
 
 Your Claude Code usage data stays on your machine.
+
+**The one request that goes out:** when you open the HTML dashboard, your browser loads the chart library Chart.js from the public CDN jsDelivr. As with any website, jsDelivr sees your IP address, but none of your usage data.
+
+**What the plugin reads:** Claude Code's logs and, if you set it up, the feed with the official percentages, both under `~/.claude/`. From the logs it keeps token counts, times, models, session IDs, the short session titles Claude Code writes itself, and file paths, never what you wrote. In your vault it looks at file paths and the frontmatter fields `status`, `type` and `tu-project`, only for the project tree, never the text of your notes.
+
+**What the plugin writes:** in your vault, the daily archive, the reports, the dashboard and the CSV files, each where you set it. Outside your vault only two things: `~/.claude/token-usage-device.json` with a random device ID (since 3.0, only once a project folder is set or the feed is copied), and the `cleanupPeriodDays` key in Claude Code's `settings.json`, only when you change Claude data retention in Settings, with a `.bak` copy made first.
 
 ---
 
@@ -368,7 +446,7 @@ Your Claude Code usage data stays on your machine.
 
 Token Usage reads the JSONL files that Claude Code writes locally. When Anthropic ships a Claude Code update that changes how session data is recorded or how internal telemetry is counted, historical values in the 30-day view may temporarily show anomalies.
 
-We review Anthropic's release notes with each Claude Code update and adapt the plugin where needed. Significant compatibility changes are documented in the changelog.
+I review Anthropic's release notes with each Claude Code update and adapt the plugin where needed, and before every release a format check compares my own current logs with the known structure. Significant compatibility changes are documented in the changelog. Not every change is announced: the separate file for compactions, for example, I only noticed with Claude Code 2.1.346.
 
 ---
 
@@ -386,7 +464,7 @@ Weeks in which the weekly rate limit was reached are highlighted. Token counts i
 
 **The 5-hour reset countdown may differ from Claude's own display.**
 
-The footer shows "Claude 5h resets in: ~Xh Ym". The tilde (~) is intentional — it signals an approximation. Claude Code writes session data to local files after each response completes, not at the moment you send your first message. A long first response (context loading, file reading) can take 10 to 25 minutes before anything is written to the log. The plugin's countdown therefore starts from the first recorded timestamp, which may lag behind the actual session start. For the precise reset time, check the plan usage section in Claude Code or on claude.ai.
+The footer shows "Claude 5h resets in: ~Xh Ym". The tilde (~) is intentional — it signals an approximation. Claude Code writes session data to local files after each response completes, not at the moment you send your first message. A long first response (context loading, file reading) can take 10 to 25 minutes before anything is written to the log. The plugin's countdown therefore starts from the first recorded timestamp, which may lag behind the actual session start. For the precise reset time, check the plan usage section in Claude Code or on claude.ai. With the optional feed, the plugin takes the start of the window from the official reading instead.
 
 ---
 
@@ -438,6 +516,44 @@ MIT License — see the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### v3.0.0 — December 2026
+
+My thank-you at the end of the year, and the biggest update so far. It started with a question from Jeff Shurtliff ([@jeffshurtliff](https://github.com/jeffshurtliff)) in [issue #3](https://github.com/beolatn/TokenUsage/issues/3): which project did my tokens go into? The answer became a project tree. Along the way came a Reports page, a Limits tab, a limit history in the daily archive and a mini view. I had announced this as 2.7, and the version number grew with the scope. Two things to know before you update: your totals may rise a little, because compactions now count, and "7 Days" counted one day too many until now. That was my mistake.
+
+**Added**
+
+- **Project tree.** A new setting, **Project folder**, names the folder whose subfolders and notes are your projects. Token Usage suggests one from your vault; without a folder nothing is assigned. Every subfolder becomes a node, down to the deepest one, with its own tokens and the total including its subfolders. Each step Claude takes goes to the folder it worked in, files written before files read. Steps across several projects show as Cross-project, work that cannot be placed as Unassigned. Notes outside the folder join a project with `tu-project: Name` in their frontmatter, and folders you moved since are found again by their name. From your vault Token Usage reads only file paths and the frontmatter fields status, type and tu-project, never the text of your notes, and for the tree it keeps only token counts and paths from the logs
+- **Projects tab in the dashboard.** The tree as a ranking for 7 days, 30 days, All or **Custom** with your own dates, by tokens or by the time with Claude. That time is an estimate from the gaps between log entries and always marked with ≈. Everything that moves a project counts for it, research as much as writing, and the tile "What is the split based on?" shows what the placement rests on: direct (a file of the project changed, or the project note linked), from context (reading and discussing in the project) and open. The status comes from the project's folder note or from a note in the folder with `type: project`. A click on a project opens its profile with key figures, calendar, models, sessions and the notes written most
+- **Reports page.** A new entry in the rail for the dashboard, the Markdown report, the vaults report and CSV, each explained in one sentence, with its location in your vault and when it was last created
+- **CSV.** A new format, **Excel, European** (semicolon, decimal comma), for Excel with German, French, Italian or Spanish settings; **International** stays the default. It applies to the sidebar and to the dashboard downloads. A fourth file, **Project tree**, has level, path, own and total in separate columns, also with the new command "Export project tree CSV"
+- **Limits tab in the dashboard.** Your 5-hour windows on a timeline, coloured by the highest official reading, with readings, limit hits, a table and where every figure comes from: counted from your logs or read from Anthropic
+- **More in the daily archive.** Up to 2.6.1 the archive kept only day totals, so once Claude Code deleted its logs, the history of your limits was gone. That was a gap in my archive. Every day file now also keeps the tokens per hour, every 5-hour window, every limit hit and every official reading, and with a project folder set the tokens per folder. Past days get this on the first run as long as their logs are complete; day totals do not change. With the feed, every official reading is also copied unchanged into a `Limits` folder in the archive. To tell computers apart, the archive uses a random ID in `~/.claude/token-usage-device.json`, never the name of your computer
+- **Mini view** for a crowded sidebar: only the three rings, switched with the new setting **Sidebar view** or the small button in the header
+
+**Changed**
+
+- **Compactions count.** When a conversation gets long, Claude Code replaces its history with a summary. Writing that summary is a request of its own, and Anthropic names compaction as one reason usage grows. Claude Code keeps these requests in a separate file. I only noticed it with Claude Code 2.1.346, and Anthropic says little about it. Token Usage now reads it and counts them in every total. A box on Analytics shows what compaction used in the last 7 days, and the glossary explains it. Your totals may rise a little because of this
+- **The header holds only refresh, the mini view switch and help.** Dashboard, report and CSV moved to the Reports page, together with the report period and their locations from Settings
+- **What meant vaults is now called Vaults.** The dashboard tab that showed your vaults was called Projects. It is called Vaults now, and so are the commands "Create Token Usage vaults report" and "Export vaults CSV", in all five languages. Command IDs, file names and CSV columns stay the same, so your hotkeys and anything built on the files keep working
+- **Faster.** Without new data the sidebar no longer recalculates; on my machine with 76,200 responses a refresh takes 16 ms instead of 776 ms, and a full rebuild 248 ms instead of 445 ms
+
+**Fixed**
+
+- **"7 Days" counted eight calendar days,** from midnight seven days ago, while the chart next to it showed seven, and "Avg / active day" divided the eight-day total by the active days of seven. That was my mistake. "7 Days" is now today plus the six days before
+- **The report period choice was in English in every language** ("30 days", "6 months"), in Settings since 2.6.1. I missed that. It now shows in your language, on the Reports page
+- **A reset ahead of time was not recognised.** When Anthropic clears your limits early, as with the free reset over the holidays, your usage drops but the reset times stay the same. Token Usage only looked at the reset time, so it divided the tokens of the whole week by the small new percentage, and the weekly limit it worked out came out far too high. I only noticed when Anthropic offered that reset. With the feed, Token Usage now sees the percentage fall and works out the limit from what came after. The Limits tab shows between which readings it happened
+- **Cache prices for the new models.** Cache reads cost 0.05× on Opus 5.6 and Sonnet 5.6 as well, and 0.025× on Fable 5.2. The glossary and the help page now say so, and the price example in the glossary uses Sonnet 5.6 instead of the older $3 and $15
+- **"No network requests" was not quite right.** When you open the HTML dashboard, your browser loads the chart library Chart.js from the public CDN jsDelivr. The README said so, the help page and the project page did not. None of your usage data is sent with it, but the sentence was wrong, and that was my mistake. All pages now name it
+
+**Known limits**
+
+- The file in which Claude Code keeps compactions is not documented and can change without notice. If it does, nothing is counted from it rather than guessed
+- The project tree follows where Claude worked, not what you meant. Work in a code folder outside your project folder shows as Unassigned and stays visible under Vaults
+- Before your logs begin, the Projects tab only has what the archive kept from 3.0 on
+- With several computers, update all of them: a computer still on 2.6.1 drops the project rows of the other when it rewrites a day. Adding up several computers is on the roadmap ([issue #4](https://github.com/beolatn/TokenUsage/issues/4))
+- The limit history reaches back only as far as your logs did on the first run. Official percentages need the feed (setup on the help page)
+- While Anthropic counts usage differently for a time, such as half over the holidays until 3 January 2027, the weekly limit worked out from the feed is higher. In the week after, the projection can be too low until a new reading corrects it
 
 ### v2.6.1 — December 2026
 
