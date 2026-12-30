@@ -434,7 +434,7 @@ Your Claude Code usage data stays on your machine.
 
 **The one request that goes out:** when you open the HTML dashboard, your browser loads the chart library Chart.js from the public CDN jsDelivr. As with any website, jsDelivr sees your IP address, but none of your usage data.
 
-**What the plugin reads:** Claude Code's logs and, if you set it up, the feed with the official percentages, both under `~/.claude/`. From the logs it keeps token counts, times, models, session IDs, the short session titles Claude Code writes itself, and file paths, never what you wrote. In your vault it looks at file paths and the frontmatter fields `status`, `type` and `tu-project`, only for the project tree, never the text of your notes.
+**What the plugin reads:** Claude Code's logs and, if you set it up, the feed with the official percentages, both under `~/.claude/`. From the logs it keeps token counts, times, models, session IDs, the short session titles Claude Code writes itself, and file paths, never what you wrote. In your vault it looks at file paths and the frontmatter fields `status`, `type` and `tu-project`, only for the project tree, never the text of your notes. Since 3.0.1 it lists only what is inside your project folder, plus folder names while it suggests one.
 
 **What the plugin writes:** in your vault, the daily archive, the reports, the dashboard and the CSV files, each where you set it. Outside your vault only two things: `~/.claude/token-usage-device.json` with a random device ID (since 3.0, only once a project folder is set or the feed is copied), and the `cleanupPeriodDays` key in Claude Code's `settings.json`, only when you change Claude data retention in Settings, with a `.bak` copy made first.
 
@@ -516,6 +516,23 @@ MIT License — see the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### v3.0.1 — January 2027
+
+A small update between the monthly ones: a wrong date in the reports, and what Obsidian's automated review pointed out about 3.0.0. Your token numbers do not change.
+
+**Fixed**
+
+- **Wrong date in the `updated` property of both Markdown reports.** The report and the vaults report wrote it as `30/12/2026, 10:27:11`. If `updated` is a **Date** or **Date & time** property in your vault, Obsidian showed 20 December 2030. It is now local time in ISO format, `2026-12-30T10:27:11`, and both types show the right day. The date format setting does not change it. When I added that setting in 2.6.1, I left `updated` as it was, although it never was an ISO date. Create a report again and its date is right. If you read this property in a query or a script, note the new format. Thanks to Jeff Shurtliff ([@jeffshurtliff](https://github.com/jeffshurtliff)) for the precise report in [issue #5](https://github.com/beolatn/TokenUsage/issues/5)
+
+**Changed**
+
+- **The project tree no longer asks for every file in your vault.** It now starts at your project folder and lists only what is inside. The suggestion for a project folder looks at folder names only, level by level, and stops at the first match. I had said the tree could not work without the full list. That was wrong
+- **A `package.json` in the repository.** Obsidian's review looks for a build script. Nothing gets built here: `main.js` is the source and the file you install. `npm run build` only checks its syntax and leaves it unchanged
+
+**Removed**
+
+- **Reading the name of your computer.** 3.0.0 did this in one place, to rename files that only my own test builds ever wrote, and only with the feed for the official percentages. The name was never stored or sent. The code did not belong in the release, and the README did not mention it. The automated review by Obsidian pointed it out. Computers are still told apart by the random device ID
 
 ### v3.0.0 — December 2026
 

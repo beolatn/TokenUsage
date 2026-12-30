@@ -2113,6 +2113,14 @@ function localDateStr(date) {
   const d = new Date(date);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
+// Local date and time as YYYY-MM-DDTHH:mm:ss (3.0.1, GitHub issue #5), the form Obsidian stores for
+// a "Date & time" property. A "Date" property reads the right day from it as well, so the reports
+// need not know which type the vault uses. No offset and no UTC: it is the user's clock.
+function localDateTimeStr(date) {
+  const d = new Date(date);
+  const p = n => String(n).padStart(2, '0');
+  return `${localDateStr(d)}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
 // Turns an archive file's `date:` value into the local midnight of the day it holds (2.6).
 // `isLocal` is true for files written since 2.6 (frontmatter `dateBasis: local`): the date is
 // the local day as written. Older files carry the UTC date of the local midnight they were
@@ -2165,7 +2173,7 @@ function localeFor(lang) {
 // Numeric date format (2.6.1, GitHub issue #2, 01.12.2026). Read as month first, 01/12 is
 // 12 January, so numeric dates can now be shown day first (default, the format the plugin has
 // always used), as ISO 8601 or month first. Only the display changes: archive file names, the
-// frontmatter `date` and `updated` fields, CSV exports and day-note keys keep their format, and
+// frontmatter `date` and `updated` fields (ISO, `updated` since 3.0.1), CSV exports and day-note keys keep their format, and
 // times stay 24 h. Dates with a month name are unambiguous and stay as they are. With the
 // default, every spot shows exactly what it showed before 2.6.1, including the few that follow
 // the language setting. The dashboard script carries its own copy of fmtDate (fD), kept identical.
@@ -3417,6 +3425,32 @@ function suggestProjectFolders(folderPaths) {
   return hits.filter(p => depth(p) === top).sort((a, b) => a.localeCompare(b)).slice(0, 5);
 }
 
+// The same suggestion for the open vault, asking only for folders, one level at a time, and stopping
+// at the first level with a hit (3.0.1). Before, it asked Obsidian for every file in the vault.
+function suggestProjectFoldersIn(vault) {
+  let level = [vault.getRoot()];
+  while (level.length) {
+    level = level.flatMap(f => f.children.filter(c => Array.isArray(c.children)));
+    const hits = suggestProjectFolders(level.map(f => f.path));
+    if (hits.length) return hits;
+  }
+  return [];
+}
+// Every folder and file below one folder as [path, kind], walked from that folder down (3.0.1), so
+// nothing outside the project folders is listed.
+function listBelowFolder(folder) {
+  const out = [];
+  const open = folder && Array.isArray(folder.children) ? [folder] : [];
+  while (open.length) {
+    for (const c of open.pop().children) {
+      const isFolder = Array.isArray(c.children);
+      out.push([c.path, isFolder ? 'folder' : 'file']);
+      if (isFolder) open.push(c);
+    }
+  }
+  return out;
+}
+
 // ── JSONL Parsing ─────────────────────────────────────────────────
 // Collects every *.jsonl below a Claude Code "projects" directory (one subfolder per working
 // directory, session files inside). Extracted from getAllSessionFiles() so the identical layout
@@ -4312,9 +4346,7 @@ class AnthropicUsageView extends obsidian.ItemView {
       const v = fm && fm['tu-project'];
       return (typeof v === 'string' && v.trim()) ? v.trim() : null;
     };
-    const listOf = (root) => app.vault.getAllLoadedFiles()
-      .filter(f => f.path && f.path.startsWith(root + '/'))
-      .map(f => [f.path, Array.isArray(f.children) ? 'folder' : 'file']);
+    const listOf = (root) => listBelowFolder(app.vault.getAbstractFileByPath(root));
     const cfg = projConfig(app.vault.adapter.basePath, roots, kindOf, tuOf, listOf);
     const tree = buildProjectTree(d.entries30, cfg);
     tree.cfg = cfg; // the Projects tab places archived rows with the same lookups (moved folders)
@@ -4363,8 +4395,7 @@ class AnthropicUsageView extends obsidian.ItemView {
   _projectsPayload() {
     const roots = (this.plugin.settings.projectFolders || []).filter(Boolean);
     if (!roots.length) {
-      const folders = this.plugin.app.vault.getAllLoadedFiles().filter(f => Array.isArray(f.children) && f.path && f.path !== '/').map(f => f.path);
-      return { roots: [], suggestion: suggestProjectFolders(folders) };
+      return { roots: [], suggestion: suggestProjectFoldersIn(this.plugin.app.vault) };
     }
     const tree = this._projectTree();
     if (!tree) return { roots, suggestion: [] };
@@ -6159,7 +6190,6 @@ class AnthropicUsageView extends obsidian.ItemView {
     // ID: no copy in this run, the next run tries again.
     const device = deviceIdOf();
     if (!device) return;
-    await this._renameHostFeedFiles(folder, device);
     const byMonth = new Map();
     for (const line of raw.split('\n')) {
       const s = line.trim();
@@ -6189,30 +6219,6 @@ class AnthropicUsageView extends obsidian.ItemView {
       else await vault.create(p, text);
     }
     this._feedBackupRaw = raw;
-  }
-
-  // One-time rename for the 2.7 test builds, which named the feed copies after the computer
-  // (feed-YYYY-MM-<hostname>.jsonl). Only files of this very computer are renamed to the device ID,
-  // and only when no file of that name exists yet; nothing is merged or deleted. Released versions
-  // never wrote such files, so for everyone else this finds nothing. Through the file manager, so
-  // Obsidian keeps any links.
-  async _renameHostFeedFiles(folder, device) {
-    if (this._hostFeedChecked) return;
-    this._hostFeedChecked = true;
-    let host = '';
-    try { host = (os.hostname() || '').replace(/[^A-Za-z0-9_-]/g, '_'); } catch (e) { return; }
-    if (!host || host === device) return;
-    const vault = this.plugin.app.vault;
-    const sub = vault.getAbstractFileByPath(`${folder}/Limits`);
-    if (!sub || !Array.isArray(sub.children)) return;
-    const re = new RegExp(`^feed-(\\d{4}-\\d{2})-${host.replace(/[-]/g, '\\-')}\\.jsonl$`);
-    for (const f of sub.children.slice()) {
-      const m = re.exec(f.name || '');
-      if (!m) continue;
-      const to = `${folder}/Limits/feed-${m[1]}-${device}.jsonl`;
-      if (vault.getAbstractFileByPath(to)) continue;
-      try { await this.plugin.app.fileManager.renameFile(f, to); } catch (e) { console.error('Token Usage feed rename error:', e); }
-    }
   }
 
   // One-time move of the archive files to the local day they really hold (2.6). Before 2.6 a
@@ -6703,9 +6709,8 @@ class AnthropicUsageView extends obsidian.ItemView {
   _buildReportContent() {
     const d   = this.data;
     const now = d.updatedAt;
-    // 2.6.1: the frontmatter `updated` keeps its fixed format (a stored value, the date format
-    // setting is display only), the visible line follows the setting.
-    const ts  = now.toLocaleString('en-GB'); // frontmatter `updated`, fixed format (2.6.1)
+    // 3.0.1 (issue #5): the frontmatter `updated` is ISO, whatever the date format setting says. Up to
+    // 3.0.0 it was 30/12/2026, 10:27:11, which Obsidian shows as 20 December 2030 in a Date property.
     const tsShown = fmtDateTime(now, 'full');
     const fmt = (n) => fmtTokens(n);
     const lines = [];
@@ -6713,7 +6718,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push('---');
     lines.push('tags: [plugin, token-usage, report]');
     lines.push(`date: ${localDateStr(now)}`);
-    lines.push(`updated: "${ts}"`);
+    lines.push(`updated: ${localDateTimeStr(now)}`);
     lines.push('---', '', '# Token Usage Report', '');
     lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}`, '');
 
@@ -6814,7 +6819,6 @@ class AnthropicUsageView extends obsidian.ItemView {
   _buildVaultReportContent() {
     const d   = this.data;
     const now = d.updatedAt;
-    const ts  = now.toLocaleString('en-GB'); // frontmatter `updated`, fixed format (2.6.1)
     const tsShown = fmtDateTime(now, 'full');
     const fmt = (n) => fmtTokens(n);
     const reportPeriodDays = d.reportPeriodDays || 30;
@@ -6825,7 +6829,7 @@ class AnthropicUsageView extends obsidian.ItemView {
     lines.push('---');
     lines.push('tags: [plugin, token-usage, vault-report]');
     lines.push(`date: ${localDateStr(now)}`);
-    lines.push(`updated: "${ts}"`);
+    lines.push(`updated: ${localDateTimeStr(now)}`);
     lines.push('---', '', '# Token Usage: Vaults', '');
     lines.push(`> Created by Token Usage Plugin v${this.plugin.manifest.version} on ${tsShown}. Covers the last ${reportPeriodDays} days (Reports page in the sidebar → Report period).`, '');
 
@@ -9121,8 +9125,7 @@ function buildSettingsUI(containerEl, app, plugin, refreshUI) {
   let projHint = [];
   if (!projNow.length) {
     try {
-      const folders = app.vault.getAllLoadedFiles().filter(f => Array.isArray(f.children) && f.path && f.path !== '/').map(f => f.path);
-      projHint = suggestProjectFolders(folders);
+      projHint = suggestProjectFoldersIn(app.vault);
     } catch (e) { projHint = []; }
   }
   const projSetting = new obsidian.Setting(containerEl)
@@ -9157,6 +9160,13 @@ class AnthropicUsageSettingTab extends obsidian.PluginSettingTab {
 // with each release that has user-facing highlights worth surfacing (skip pure bugfix
 // releases — see AnthropicUsagePlugin._maybeShowWhatsNew()).
 const WHATS_NEW_HIGHLIGHTS = {
+  '3.0.1': [
+    'Fixed: both Markdown reports wrote the property "updated" in a format Obsidian cannot read as a date. If "updated" is a Date property in your vault, it showed a wrong day, for example 20 December 2030 instead of 30 December 2026. That was my mistake. Create a report again and its date is right. Thanks to jeffshurtliff for reporting it on GitHub.',
+
+    'Removed: Token Usage no longer reads the name of your computer. 3.0.0 did so in one place, only with the feed for the official percentages, and never stored or sent it. It was left over from my test builds.',
+
+    'Less access: the project tree now lists only what is inside your project folder, and the folder suggestion looks at folder names only. 3.0.0 asked Obsidian for every file in the vault. Your figures stay the same.',
+  ],
   '3.0.0': [
     'Token Usage 3.0 is my thank-you at the end of the year. It started with a question from jeffshurtliff on GitHub: which project did my tokens go into?',
 

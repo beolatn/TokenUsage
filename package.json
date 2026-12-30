@@ -1,0 +1,9 @@
+{
+  "name": "obsidian-token-usage",
+  "private": true,
+  "description": "Token Usage is plain JavaScript. main.js is the source and the released file, nothing is bundled or generated. The build script only checks its syntax and leaves it unchanged.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node --check main.js"
+  }
+}
